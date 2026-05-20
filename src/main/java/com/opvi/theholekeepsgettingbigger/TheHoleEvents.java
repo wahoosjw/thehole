@@ -128,15 +128,15 @@ public class TheHoleEvents {
 
                     var structureManager = level.getStructureManager();
                     var id = ResourceLocation.fromNamespaceAndPath("thehole", "structure");
-                    var template = structureManager.getOrCreate(id);
-                    if (template == null) {
+                    var templateOpt = structureManager.get(id);
+                    if (templateOpt.isEmpty()) {
                         ctx.getSource().sendFailure(Component.literal("Could not find structure.nbt!"));
                         return 0;
                     }
-                    template.placeInWorld(
+                    templateOpt.get().placeInWorld(
                         level,
                         targetPos,
-                        targetPos,
+                        BlockPos.ZERO,
                         new net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings(),
                         level.random,
                         2
