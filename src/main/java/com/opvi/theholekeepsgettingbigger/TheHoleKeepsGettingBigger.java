@@ -1,15 +1,16 @@
 package com.opvi.theholekeepsgettingbigger;
-import net.minecraft.resources.ResourceLocation;
-import net.neoforged.fml.ModLoadingContext;
+
+import com.mojang.logging.LogUtils;
 import net.neoforged.fml.common.Mod;
-import net.minecraft.server.packs.PackType;
+import org.slf4j.Logger;
 
 
 @Mod(TheHoleKeepsGettingBigger.MODID)
 public class TheHoleKeepsGettingBigger {
-	public static final String MODID = "thehole";
-	
+    private static final Logger LOGGER = LogUtils.getLogger();
+    public static final String MODID = "thehole";
+
     public TheHoleKeepsGettingBigger() {
-        System.out.println("[TheHole] The Hole Keeps Getting Bigger mod loaded!");
+        LOGGER.info("The Hole Keeps Getting Bigger mod loaded!");
     }
 }
