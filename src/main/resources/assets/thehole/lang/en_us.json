@@ -1,0 +1,8 @@
+{
+  "itemGroup.thehole": "The Hole",
+  "item.thehole.example_item": "Example Item",
+  "advancements.thehole.root.title": "The Hole",
+  "advancements.thehole.root.description": "It keeps getting bigger",
+  "advancements.thehole.example_advancement.title": "Example Advancement",
+  "advancements.thehole.example_advancement.description": "Granted by /thehole advancement trigger example"
+}

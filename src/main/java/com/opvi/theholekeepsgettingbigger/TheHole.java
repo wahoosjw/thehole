@@ -1,41 +1,74 @@
 package com.opvi.theholekeepsgettingbigger;
 
+import com.mojang.logging.LogUtils;
+import com.mojang.serialization.Codec;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Holder;
-import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
-import net.minecraft.world.level.Level;
-import net.minecraft.world.level.LevelHeightAccessor;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.saveddata.SavedData;
+import net.minecraft.world.level.saveddata.SavedDataType;
+import org.slf4j.Logger;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
 
-import java.util.LinkedList;
-import java.util.Queue;
-
-
+/**
+ * The state of The Hole, saved with the overworld in {@code data/thehole/hole.dat}.
+ */
 public class TheHole extends SavedData {
-    public final Queue<BlockPos> blocksToRemove = new LinkedList<>();
-    public boolean HoleGenerated = false;
+    private static final Logger LOGGER = LogUtils.getLogger();
+
+    /** Ticks to wait after one expansion finishes before starting the next (200 ticks = 10 seconds). */
+    public static int EXPAND_INTERVAL_TICKS = 200;
+    public static final int INITIAL_RADIUS = 5;
+    /** How far above the surface the hole's shaft is kept clear. */
+    public static final int CLEAR_HEIGHT_ABOVE = 500;
+    /** The hole opens up to this many blocks away from the player (or world spawn) in X and Z. */
+    private static final int SPAWN_SPREAD = 10;
+    private static final long TICKS_PER_DAY = 24000L;
+    /**
+     * Update clients only. Skipping neighbour updates keeps sand, gravel and water from cascading
+     * into the hole, and is much faster when removing thousands of blocks.
+     */
+    private static final int SET_BLOCK_FLAGS = Block.UPDATE_CLIENTS;
+
+    public static final Codec<TheHole> CODEC = CompoundTag.CODEC.xmap(TheHole::fromTag, TheHole::toTag);
+    public static final SavedDataType<TheHole> TYPE = new SavedDataType<>(
+        Identifier.fromNamespaceAndPath(TheHoleKeepsGettingBigger.MODID, "hole"), TheHole::new, CODEC);
+
+    /** Blocks waiting to be removed, oldest first. A set, so duplicate checks are O(1). */
+    public final Set<BlockPos> blocksToRemove = new LinkedHashSet<>();
+    public boolean holeGenerated = false;
     public int holeX = 0;
     public int holeY = 0;
     public int holeZ = 0;
-    public int holeGrowthRate = 1;
     public int holeLevel = 0;
     public int holeDepth = 0;
     public int holeRadiusX = 0;
     public int holeRadiusZ = 0;
-    public boolean needsShaftClear = false;
     public int rateX = 1;
     public int rateY = 1;
     public int rateZ = 1;
+    public boolean needsShaftClear = false;
+    /** Ticks since the last expansion finished. Saved, so a restart doesn't reset the timer. */
+    public int tickCounter = 0;
+    /** How many queued blocks to remove each tick. Set at each expansion so the queue drains in about one interval. */
+    public int blocksPerTick = 1;
+    /** The last overworld day number seen, used to notice each new day. -1 until the first tick. */
+    public long lastSeenDay = -1;
 
     // Hole growth handlers by level
     private static final Map<Integer, BiConsumer<ServerLevel, BlockPos>> LEVEL_HANDLERS = new HashMap<>();
@@ -43,7 +76,7 @@ public class TheHole extends SavedData {
         LEVEL_HANDLERS.put(1, (level, pos) -> {
             // Example: deeper pit
             for (int y = 0; y < 3; y++) {
-                level.setBlock(pos.below(y), Blocks.AIR.defaultBlockState(), 2);
+                level.setBlock(pos.below(y), Blocks.AIR.defaultBlockState(), SET_BLOCK_FLAGS);
             }
         });
 
@@ -51,330 +84,279 @@ public class TheHole extends SavedData {
             // Example: place obsidian floor
             for (int x = -2; x <= 2; x++) {
                 for (int z = -2; z <= 2; z++) {
-                    level.setBlock(pos.offset(x, -5, z), Blocks.OBSIDIAN.defaultBlockState(), 2);
+                    level.setBlock(pos.offset(x, -5, z), Blocks.OBSIDIAN.defaultBlockState(), SET_BLOCK_FLAGS);
                 }
             }
         });
     }
 
-    /**
-     * Levels up the hole by incrementing its level and running the handler for the new level if it exists.
-     * If no handler exists for the new level, it reports and returns gracefully.
-     */
+    public static TheHole get(ServerLevel level) {
+        return level.getDataStorage().computeIfAbsent(TYPE);
+    }
+
+    /** Runs once per overworld tick. */
+    public void tick(ServerLevel level) {
+        checkForNewDay(level);
+        if (!holeGenerated) return;
+
+        if (!blocksToRemove.isEmpty()) {
+            removeQueuedBlocks(level);
+        } else if (needsShaftClear) {
+            clearShaft(level);
+            needsShaftClear = false;
+            tickCounter = 0;
+        } else if (++tickCounter >= EXPAND_INTERVAL_TICKS) {
+            expandHole(level);
+            tickCounter = 0;
+        }
+        setDirty();
+    }
+
+    /** Opens the hole at the first dawn after the mod is running. */
+    private void checkForNewDay(ServerLevel level) {
+        long day = level.getOverworldClockTime() / TICKS_PER_DAY;
+        boolean newDay = lastSeenDay >= 0 && day > lastSeenDay;
+        if (day != lastSeenDay) {
+            lastSeenDay = day;
+            setDirty();
+        }
+        if (newDay && !holeGenerated) {
+            BlockPos origin = level.players().isEmpty()
+                ? level.getRespawnData().pos()
+                : level.players().get(0).blockPosition();
+            LOGGER.info("A new day has dawned. The Hole opens...");
+            generateHole(level, origin.getX(), origin.getZ());
+        }
+    }
+
     public boolean levelUpHole(ServerLevel level) {
-        this.holeLevel++;
-        BiConsumer<ServerLevel, BlockPos> handler = LEVEL_HANDLERS.get(this.holeLevel);
-        if (handler != null) {
-            handler.accept(level, new BlockPos(this.holeX, this.holeY, this.holeZ));
-            System.out.println("Hole leveled up to " + this.holeLevel);
-            return true;
-        } else {
-            System.out.println("Hole level " + this.holeLevel + " does not exist.");
-            this.holeLevel--; // Revert level up
+        BiConsumer<ServerLevel, BlockPos> handler = LEVEL_HANDLERS.get(this.holeLevel + 1);
+        if (handler == null) {
+            LOGGER.info("Hole level {} does not exist.", this.holeLevel + 1);
             return false;
         }
+        this.holeLevel++;
+        handler.accept(level, center());
+        setDirty();
+        LOGGER.info("Hole leveled up to {}", this.holeLevel);
+        return true;
     }
 
-    public int findTrueSurfaceY(ServerLevel level, int x, int z) {
-        int minY = level.getMinY();
-        System.out.println("Min Y: " + minY);
-        int maxY = minY + level.getHeight();
-        System.out.println("Max Y: " + maxY);
+    public BlockPos center() {
+        return new BlockPos(holeX, holeY, holeZ);
+    }
 
+    /** Returns the Y of the ground at (x, z), ignoring water, trees, and plants growing on top of it. */
+    public static int findSurfaceY(ServerLevel level, int x, int z) {
+        int topY = level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) - 1;
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-
-        for (int y = maxY - 1; y >= minY; y--) {
+        for (int y = topY; y >= level.getMinY(); y--) {
             pos.set(x, y, z);
-            Block block = level.getBlockState(pos).getBlock();
-
-            // Skip air, water, logs, leaves, coral, mushrooms, bamboo, sugar cane
-            if (block == Blocks.AIR || block == Blocks.WATER) continue;
-            String blockStr = block.toString().toLowerCase();
-            if (blockStr.contains("leaves") || blockStr.contains("log") ||
-                blockStr.contains("kelp") || blockStr.contains("grass") ||
-                blockStr.contains("tall_grass") || blockStr.contains("mob") ||
-                blockStr.contains("coral") || blockStr.contains("mushroom") ||
-                blockStr.contains("bamboo") || blockStr.contains("sugar_cane") ||
-                blockStr.contains("seagrass")) continue;
-            System.out.println(block.toString());
-
-            // Found the first valid terrain block
-            return y;
+            if (isGround(level, pos, level.getBlockState(pos))) {
+                return y;
+            }
+        }
+        return level.getMinY();
     }
 
-    // Fallback — place at minY if nothing valid found
-    return minY;
-}
+    private static boolean isGround(ServerLevel level, BlockPos pos, BlockState state) {
+        if (state.isAir() || state.getFluidState().is(FluidTags.WATER)) return false; // also kelp and seagrass
+        if (state.is(BlockTags.LOGS) || state.is(BlockTags.LEAVES) || state.is(Blocks.BAMBOO)) return false;
+        if (state.is(Blocks.BROWN_MUSHROOM_BLOCK) || state.is(Blocks.RED_MUSHROOM_BLOCK) || state.is(Blocks.MUSHROOM_STEM)) return false;
+        // Things you can walk through: grass, flowers, sugar cane, saplings, coral fans...
+        return !state.getCollisionShape(level, pos).isEmpty();
+    }
 
-    public void generateHole(ServerLevel level, int x, int y, int z) {
-        if (HoleGenerated) {
-            System.out.println("The hole has already been generated.");
+    /** Opens the hole on the ground near (originX, originZ). */
+    public void generateHole(ServerLevel level, int originX, int originZ) {
+        int x = originX + level.getRandom().nextInt(SPAWN_SPREAD * 2 + 1) - SPAWN_SPREAD;
+        int z = originZ + level.getRandom().nextInt(SPAWN_SPREAD * 2 + 1) - SPAWN_SPREAD;
+        generateHoleAt(level, new BlockPos(x, findSurfaceY(level, x, z), z));
+    }
+
+    /** Opens the hole with its surface centre at {@code center}. */
+    public void generateHoleAt(ServerLevel level, BlockPos center) {
+        if (holeGenerated) {
+            LOGGER.info("The hole has already been generated.");
             return;
         }
-        // Randomize x and z within ±10
-        this.holeX = x + (int)(Math.random() * 21) - 10;
-        this.holeZ = z + (int)(Math.random() * 21) - 10;
-        this.holeY = findTrueSurfaceY(level, this.holeX, this.holeZ);
-        System.out.println("True surface Y: " + this.holeY);
+        holeX = center.getX();
+        holeY = center.getY();
+        holeZ = center.getZ();
+        holeRadiusX = INITIAL_RADIUS;
+        holeRadiusZ = INITIAL_RADIUS;
+        holeDepth = INITIAL_RADIUS;
+        LOGGER.info("Generating hole at {}, {}, {}", holeX, holeY, holeZ);
 
-        // Radius of the hole
-        int radius = 5;
-        System.out.println("Generating hole at: " + this.holeX + ", " + this.holeY + ", " + this.holeZ);
-        // Clear downward (cylindrical pit)
-        int depth = radius; // You can adjust depth as needed
-        for (int dx = -radius; dx <= radius; dx++) {
-            for (int dz = -radius; dz <= radius; dz++) {
-            double distance = Math.sqrt(dx * dx + dz * dz);
-            if (distance <= radius) {
-                for (int dy = 0; dy <= depth; dy++) {
-                    BlockPos pos = new BlockPos(this.holeX + dx, this.holeY - dy, this.holeZ + dz);
-                    
-                    level.setBlock(pos, Blocks.AIR.defaultBlockState(), 2);
-                }
-            }
-            }
-        this.needsShaftClear = true;
-        this.expandHole(level);
-        }
+        // Carve the initial pit and the shaft above it right away.
+        carve(level);
 
-    // Clear cylinder above hole
-    int cylinderHeight = 500;
-    for (int dy = 1; dy <= cylinderHeight; dy++) {
-        for (int dx = -radius; dx <= radius; dx++) {
-            for (int dz = -radius; dz <= radius; dz++) {
-                if (Math.sqrt(dx * dx + dz * dz) <= radius) {
-                    BlockPos pos = new BlockPos(this.holeX + dx, this.holeY + dy, this.holeZ + dz);
-                    level.setBlock(pos, Blocks.AIR.defaultBlockState(), 2);
-                 }   
-            }
-        }
+        holeGenerated = true;
+        needsShaftClear = false;
+        tickCounter = 0;
+        setDirty();
+        runLevelHandler(level, center);
     }
 
-    runLevelHandler(level, new BlockPos(x, y, z));
-    }
-
+    /**
+     * Sweeps the whole hole again after an expansion, catching anything that ended up inside it
+     * (blocks placed by players, falling blocks, and so on).
+     */
     public void clearShaft(ServerLevel level) {
-        int minY = Math.max(-56, this.holeY - this.holeDepth); // bottom of the hole
-        int maxY = level.getMaxY() - 1;
-        for (int dx = -this.holeRadiusX; dx <= this.holeRadiusX; dx++) {
-            for (int dz = -this.holeRadiusZ; dz <= this.holeRadiusZ; dz++) {
-                double norm = Math.sqrt(
-                    (dx * dx) / (double)(this.holeRadiusX * this.holeRadiusX) +
-                    (dz * dz) / (double)(this.holeRadiusZ * this.holeRadiusZ)
-                );
-                if (norm <= 1.0) {
-                    int x = this.holeX + dx;
-                    int z = this.holeZ + dz;
-                    for (int y = minY; y <= maxY; y++) {
-                        BlockPos pos = new BlockPos(x, y, z);
-                        if (!level.getBlockState(pos).isAir()) {
-                            level.setBlock(pos, Blocks.AIR.defaultBlockState(), 2);
-                        }
+        carve(level);
+    }
+
+    /** Removes every removable block inside the hole's current outline, from its floor to the top of the shaft. */
+    private void carve(ServerLevel level) {
+        int bottomY = Math.max(level.getMinY(), holeY - holeDepth);
+        int topY = Math.min(level.getMaxY(), holeY + CLEAR_HEIGHT_ABOVE);
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        for (int dx = -holeRadiusX; dx <= holeRadiusX; dx++) {
+            for (int dz = -holeRadiusZ; dz <= holeRadiusZ; dz++) {
+                if (!isInside(dx, dz, holeRadiusX, holeRadiusZ)) continue;
+                for (int y = bottomY; y <= topY; y++) {
+                    pos.set(holeX + dx, y, holeZ + dz);
+                    if (isRemovable(level, pos)) {
+                        level.setBlock(pos, Blocks.AIR.defaultBlockState(), SET_BLOCK_FLAGS);
                     }
                 }
             }
         }
     }
-    public boolean expandHole(ServerLevel level) {
-        System.out.println("Expanding hole...");
-        int prevRadiusX = this.holeRadiusX;
-        int prevRadiusZ = this.holeRadiusZ;
-        int prevDepth   = this.holeDepth;
 
-        this.holeRadiusX += this.rateX;
-        this.holeRadiusZ += this.rateZ;
-        this.holeDepth   += this.rateY;
+    /** Grows the hole by one step and queues the newly swallowed blocks for gradual removal. */
+    public void expandHole(ServerLevel level) {
+        LOGGER.info("Expanding hole...");
+        int prevRadiusX = holeRadiusX;
+        int prevRadiusZ = holeRadiusZ;
+        int prevDepth = holeDepth;
+        holeRadiusX += rateX;
+        holeRadiusZ += rateZ;
+        holeDepth += rateY;
 
-        boolean changed = false;
+        int newFloorY = holeY - holeDepth;
+        int oldFloorY = holeY - prevDepth;
+        int topY = Math.min(level.getMaxY(), holeY + CLEAR_HEIGHT_ABOVE);
 
-        // First, add the new bottom floor blocks (prioritize these)
-        changed |= addBottomShell(level, prevDepth, this.holeDepth, prevRadiusX, prevRadiusZ);
-
-        // Then, add the new side wall shell blocks
-        changed |= addSideShell(level, prevRadiusX, prevRadiusZ);
-
-        // Optionally, clear above as well (cylinder up, only new shell)
-        changed |= addUpperShell(level, prevRadiusX, prevRadiusZ);
-        this.needsShaftClear = true;
-       return changed;
-    }
-
-    private boolean addBottomShell(ServerLevel level, int prevDepth, int newDepth, int prevRadiusX, int prevRadiusZ) {
-        boolean changed = false;
-        for (int dx = -this.holeRadiusX; dx <= this.holeRadiusX; dx++) {
-            for (int dz = -this.holeRadiusZ; dz <= this.holeRadiusZ; dz++) {
-                double norm = Math.sqrt(
-                    (dx * dx) / (double)(this.holeRadiusX * this.holeRadiusX) +
-                    (dz * dz) / (double)(this.holeRadiusZ * this.holeRadiusZ)
-                );
-                if (norm <= 1.0) {
-                    for (int dy = prevDepth + 1; dy <= newDepth; dy++) {
-                        int x = this.holeX + dx;
-                        int y = this.holeY - dy;
-                        int z = this.holeZ + dz;
-                        if (y >= -56 && y < level.getMaxY()) {
-                            BlockPos pos = new BlockPos(x, y, z);
-                            if (!level.getBlockState(pos).isAir() && !this.blocksToRemove.contains(pos)) {
-                                this.blocksToRemove.add(pos);
-                                changed = true;
-                            }
-                        }
-                    }
+        // Columns that are inside the hole now but weren't before.
+        List<int[]> newRing = new ArrayList<>();
+        for (int dx = -holeRadiusX; dx <= holeRadiusX; dx++) {
+            for (int dz = -holeRadiusZ; dz <= holeRadiusZ; dz++) {
+                if (isInside(dx, dz, holeRadiusX, holeRadiusZ) && !isInside(dx, dz, prevRadiusX, prevRadiusZ)) {
+                    newRing.add(new int[] {dx, dz});
                 }
             }
         }
-        return changed;
-    }
 
-    private boolean addSideShell(ServerLevel level, int prevRadiusX, int prevRadiusZ) {
-        boolean changed = false;
-        for (int dx = -this.holeRadiusX; dx <= this.holeRadiusX; dx++) {
-            for (int dz = -this.holeRadiusZ; dz <= this.holeRadiusZ; dz++) {
-                double normPrev = (prevRadiusX == 0 || prevRadiusZ == 0) ? 2.0 : Math.sqrt(
-                    (dx * dx) / (double)(prevRadiusX * prevRadiusX) +
-                    (dz * dz) / (double)(prevRadiusZ * prevRadiusZ)
-                );
-                double normNew = Math.sqrt(
-                    (dx * dx) / (double)(this.holeRadiusX * this.holeRadiusX) +
-                    (dz * dz) / (double)(this.holeRadiusZ * this.holeRadiusZ)
-                );
-                // Only process the new shell (was outside before, now inside)
-                if (normNew <= 1.0 && normPrev > 1.0) {
-                    for (int dy = 0; dy <= this.holeDepth; dy++) {
-                        int x = this.holeX + dx;
-                        int y = this.holeY - dy;
-                        int z = this.holeZ + dz;
-                        if (y >= -56 && y < level.getMaxY()) {
-                            BlockPos pos = new BlockPos(x, y, z);
-                            if (!level.getBlockState(pos).isAir() && !this.blocksToRemove.contains(pos)) {
-                                this.blocksToRemove.add(pos);
-                                changed = true;
-                            }
-                        }
-                    }
+        // 1. The new floor, across the whole hole (removed first).
+        for (int dx = -holeRadiusX; dx <= holeRadiusX; dx++) {
+            for (int dz = -holeRadiusZ; dz <= holeRadiusZ; dz++) {
+                if (!isInside(dx, dz, holeRadiusX, holeRadiusZ)) continue;
+                for (int y = oldFloorY - 1; y >= newFloorY; y--) {
+                    queueIfRemovable(level, holeX + dx, y, holeZ + dz);
                 }
             }
         }
-        return changed;
-    }
-
-    private boolean addUpperShell(ServerLevel level, int prevRadiusX, int prevRadiusZ) {
-        boolean changed = false;
-        int cylinderHeight = 500;
-        for (int dy = 1; dy <= cylinderHeight; dy++) {
-            for (int dx = -this.holeRadiusX; dx <= this.holeRadiusX; dx++) {
-                for (int dz = -this.holeRadiusZ; dz <= this.holeRadiusZ; dz++) {
-                    double normPrev = (prevRadiusX == 0 || prevRadiusZ == 0) ? 2.0 : Math.sqrt(
-                        (dx * dx) / (double)(prevRadiusX * prevRadiusX) +
-                        (dz * dz) / (double)(prevRadiusZ * prevRadiusZ)
-                    );
-                    double normNew = Math.sqrt(
-                        (dx * dx) / (double)(this.holeRadiusX * this.holeRadiusX) +
-                        (dz * dz) / (double)(this.holeRadiusZ * this.holeRadiusZ)
-                    );
-                    if (normNew <= 1.0 && normPrev > 1.0) {
-                        int x = this.holeX + dx;
-                        int y = this.holeY + dy;
-                        int z = this.holeZ + dz;
-                        if (y > level.getMaxY() - 1 || y < -56) continue;
-                        BlockPos pos = new BlockPos(x, y, z);
-                        if (!level.getBlockState(pos).isAir() && !this.blocksToRemove.contains(pos)) {
-                            this.blocksToRemove.add(pos);
-                            changed = true;
-                        }
-                    }
-                }
+        // 2. The new ring of wall, from the surface down to the old floor.
+        for (int[] column : newRing) {
+            for (int y = holeY; y >= oldFloorY; y--) {
+                queueIfRemovable(level, holeX + column[0], y, holeZ + column[1]);
             }
         }
-        return changed;
+        // 3. The new ring above the surface, one layer at a time from the bottom up.
+        for (int y = holeY + 1; y <= topY; y++) {
+            for (int[] column : newRing) {
+                queueIfRemovable(level, holeX + column[0], y, holeZ + column[1]);
+            }
+        }
+
+        blocksPerTick = Math.max(1, (blocksToRemove.size() + EXPAND_INTERVAL_TICKS - 1) / EXPAND_INTERVAL_TICKS);
+        needsShaftClear = true;
+        setDirty();
     }
 
-    public static TheHole load(CompoundTag tag) {
+    /** Removes up to {@link #blocksPerTick} queued blocks. */
+    public void removeQueuedBlocks(ServerLevel level) {
+        Iterator<BlockPos> it = blocksToRemove.iterator();
+        for (int i = 0; i < blocksPerTick && it.hasNext(); i++) {
+            BlockPos pos = it.next();
+            it.remove();
+            if (isRemovable(level, pos)) {
+                level.setBlock(pos, Blocks.AIR.defaultBlockState(), SET_BLOCK_FLAGS);
+            }
+        }
+        setDirty();
+    }
+
+    private void queueIfRemovable(ServerLevel level, int x, int y, int z) {
+        if (y < level.getMinY() || y > level.getMaxY()) return;
+        BlockPos pos = new BlockPos(x, y, z);
+        if (isRemovable(level, pos)) {
+            blocksToRemove.add(pos);
+        }
+    }
+
+    /** Air is already gone, and unbreakable blocks (bedrock, end portal frames...) are left alone. */
+    private static boolean isRemovable(ServerLevel level, BlockPos pos) {
+        BlockState state = level.getBlockState(pos);
+        return !state.isAir() && state.getDestroySpeed(level, pos) >= 0;
+    }
+
+    /** Whether the column at offset (dx, dz) from the centre is inside an ellipse with radii (rx, rz). */
+    private static boolean isInside(int dx, int dz, int rx, int rz) {
+        if (rx <= 0 || rz <= 0) return false;
+        return (dx * dx) / (double) (rx * rx) + (dz * dz) / (double) (rz * rz) <= 1.0;
+    }
+
+    public void runLevelHandler(ServerLevel level, BlockPos center) {
+        BiConsumer<ServerLevel, BlockPos> handler = LEVEL_HANDLERS.get(holeLevel);
+        if (handler != null) {
+            handler.accept(level, center);
+        }
+    }
+
+    private static TheHole fromTag(CompoundTag tag) {
         TheHole data = new TheHole();
-        data.HoleGenerated = tag.getBoolean("HoleGenerated");
-        data.holeX = tag.getInt("holeX");
-        data.holeY = tag.getInt("holeY");
-        data.holeZ = tag.getInt("holeZ");
-        data.holeGrowthRate = tag.getInt("holeGrowthRate");
-        data.holeLevel = tag.getInt("holeLevel");
-        data.needsShaftClear = tag.getBoolean("needsShaftClear");
-
-        // Load radius, depth, and rates
-        data.holeRadiusX = tag.getInt("holeRadiusX");
-        data.holeRadiusZ = tag.getInt("holeRadiusZ");
-        data.holeDepth = tag.getInt("holeDepth");
-        data.rateX = tag.getInt("rateX");
-        data.rateY = tag.getInt("rateY");
-        data.rateZ = tag.getInt("rateZ");
-
-        // Load blocksToRemove queue
-        data.blocksToRemove.clear();
-        if (tag.contains("blocksToRemove", net.minecraft.nbt.Tag.TAG_LIST)) {
-            var list = tag.getList("blocksToRemove", net.minecraft.nbt.Tag.TAG_COMPOUND);
-            for (int i = 0; i < list.size(); i++) {
-                CompoundTag posTag = list.getCompound(i);
-                BlockPos pos = new BlockPos(posTag.getInt("x"), posTag.getInt("y"), posTag.getInt("z"));
-                data.blocksToRemove.add(pos);
-            }
+        data.holeGenerated = tag.getBooleanOr("HoleGenerated", false);
+        data.holeX = tag.getIntOr("holeX", 0);
+        data.holeY = tag.getIntOr("holeY", 0);
+        data.holeZ = tag.getIntOr("holeZ", 0);
+        data.holeLevel = tag.getIntOr("holeLevel", 0);
+        data.needsShaftClear = tag.getBooleanOr("needsShaftClear", false);
+        data.tickCounter = tag.getIntOr("tickCounter", 0);
+        data.blocksPerTick = tag.getIntOr("blocksPerTick", 1);
+        data.lastSeenDay = tag.getLongOr("lastSeenDay", -1L);
+        data.holeRadiusX = tag.getIntOr("holeRadiusX", 0);
+        data.holeRadiusZ = tag.getIntOr("holeRadiusZ", 0);
+        data.holeDepth = tag.getIntOr("holeDepth", 0);
+        data.rateX = tag.getIntOr("rateX", 1);
+        data.rateY = tag.getIntOr("rateY", 1);
+        data.rateZ = tag.getIntOr("rateZ", 1);
+        // Positions are packed into longs: far smaller on disk than one compound tag per block.
+        for (long packed : tag.getLongArray("blocksToRemove").orElse(new long[0])) {
+            data.blocksToRemove.add(BlockPos.of(packed));
         }
-
         return data;
     }
 
-    @Override
-    public CompoundTag save(CompoundTag tag, HolderLookup.Provider registries) {
-        tag.putBoolean("HoleGenerated", HoleGenerated);
+    private CompoundTag toTag() {
+        CompoundTag tag = new CompoundTag();
+        tag.putBoolean("HoleGenerated", holeGenerated);
         tag.putInt("holeX", holeX);
         tag.putInt("holeY", holeY);
         tag.putInt("holeZ", holeZ);
-        tag.putInt("holeGrowthRate", holeGrowthRate);
         tag.putInt("holeLevel", holeLevel);
         tag.putBoolean("needsShaftClear", needsShaftClear);
-
-        // Save radius, depth, and rates
+        tag.putInt("tickCounter", tickCounter);
+        tag.putInt("blocksPerTick", blocksPerTick);
+        tag.putLong("lastSeenDay", lastSeenDay);
         tag.putInt("holeRadiusX", holeRadiusX);
         tag.putInt("holeRadiusZ", holeRadiusZ);
         tag.putInt("holeDepth", holeDepth);
         tag.putInt("rateX", rateX);
         tag.putInt("rateY", rateY);
         tag.putInt("rateZ", rateZ);
-
-        // Save blocksToRemove queue
-        var list = new net.minecraft.nbt.ListTag();
-        for (BlockPos pos : blocksToRemove) {
-            CompoundTag posTag = new CompoundTag();
-            posTag.putInt("x", pos.getX());
-            posTag.putInt("y", pos.getY());
-            posTag.putInt("z", pos.getZ());
-            list.add(posTag);
-        }
-        tag.put("blocksToRemove", list);
-
+        tag.putLongArray("blocksToRemove", blocksToRemove.stream().mapToLong(BlockPos::asLong).toArray());
         return tag;
     }
-
-    public static final class Factory {
-        public static TheHole load(CompoundTag tag, HolderLookup.Provider registries) {
-            return TheHole.load(tag);
-        }
-
-        public static java.util.function.Supplier<TheHole> constructor() {
-            return TheHole::new;
-        }
-    }
-
-    public static TheHole get(ServerLevel level) {
-        SavedData.Factory<TheHole> factory = new SavedData.Factory<>(
-            TheHole::new,
-            (tag, registries) -> TheHole.load(tag)
-        );
-        return level.getDataStorage().computeIfAbsent(factory, "thehole_data");
-    }
-
-    public void runLevelHandler(ServerLevel level, BlockPos center) {
-        if (LEVEL_HANDLERS.containsKey(holeLevel)) {
-            LEVEL_HANDLERS.get(holeLevel).accept(level, center);
-        }
-    }
-
 }

@@ -1,0 +1,7 @@
+{
+  "type": "thehole:transform",
+  "ingredient": "minecraft:dirt",
+  "result": {
+    "id": "thehole:example_item"
+  }
+}
