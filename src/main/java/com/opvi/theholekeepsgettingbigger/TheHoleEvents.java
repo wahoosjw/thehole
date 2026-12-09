@@ -1,77 +1,51 @@
 package com.opvi.theholekeepsgettingbigger;
 
 import com.mojang.brigadier.CommandDispatcher;
-import com.mojang.logging.LogUtils;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.block.Blocks;
-import org.slf4j.Logger;
-
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
+import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.tick.LevelTickEvent;
 
-import java.util.Iterator;
+import java.util.Optional;
 
 import static net.minecraft.commands.Commands.literal;
 
 @EventBusSubscriber(modid = TheHoleKeepsGettingBigger.MODID)
 public class TheHoleEvents {
-    private static final Logger LOGGER = LogUtils.getLogger();
-    public static int HOLE_EXPAND_INTERVAL_TICKS = 200;
+    /** Loaded from {@code data/thehole/structure/structure.nbt}. */
+    public static final Identifier HOLE_TEMPLATE = Identifier.fromNamespaceAndPath(TheHoleKeepsGettingBigger.MODID, "structure");
 
     @SubscribeEvent
-    public static void onWorldTick(LevelTickEvent.Post event) {
-        if (!(event.getLevel() instanceof ServerLevel level)) return;
-        if (!level.dimension().equals(Level.OVERWORLD)) return;
-        TheHole myHole = TheHole.get(level);
+    public static void onLevelTick(LevelTickEvent.Post event) {
+        if (event.getLevel() instanceof ServerLevel level && level.dimension() == Level.OVERWORLD) {
+            TheHole.get(level).tick(level);
+        }
+    }
 
-        int ticksLeft = HOLE_EXPAND_INTERVAL_TICKS - myHole.tickCounter;
-        int blocksInQueue = myHole.blocksToRemove.size();
-        int blocksPerTick = 1;
-        if (ticksLeft > 0) {
-            blocksPerTick = Math.max(1, blocksInQueue / ticksLeft);
+    /**
+     * Places a structure template with its minimum corner at {@code pos}.
+     * Returns false if the template doesn't exist.
+     */
+    public static boolean placeTemplate(ServerLevel level, Identifier id, BlockPos pos) {
+        // get() returns empty when the file is missing. getOrCreate() would instead cache and return an empty template.
+        Optional<StructureTemplate> template = level.getStructureTemplateManager().get(id);
+        if (template.isEmpty()) {
+            return false;
         }
-        for (int i = 0; i < blocksPerTick && !myHole.blocksToRemove.isEmpty(); i++) {
-            Iterator<BlockPos> iter = myHole.blocksToRemove.iterator();
-            BlockPos pos = iter.next();
-            iter.remove();
-            level.setBlock(pos, Blocks.AIR.defaultBlockState(), 2);
-        }
-
-        if (myHole.blocksToRemove.isEmpty() && myHole.HoleGenerated && myHole.needsShaftClear) {
-            LOGGER.info("Clearing shaft...");
-            myHole.clearShaft(level);
-            myHole.needsShaftClear = false;
-            myHole.setDirty();
-            myHole.tickCounter = 0;
-        }
-
-        if (myHole.blocksToRemove.isEmpty() && myHole.HoleGenerated && !myHole.needsShaftClear) {
-            myHole.tickCounter++;
-            if (myHole.tickCounter >= HOLE_EXPAND_INTERVAL_TICKS) {
-                myHole.expandHole(level);
-                myHole.setDirty();
-                myHole.needsShaftClear = true;
-                myHole.tickCounter = 0;
-            }
-        }
-
-        long time = level.getDayTime();
-        if (time % 24000L == 0 && !myHole.HoleGenerated) {
-            LOGGER.info("Generating The Hole...");
-            BlockPos origin = level.players().isEmpty()
-                ? level.getSharedSpawnPos()
-                : level.players().get(0).blockPosition();
-            myHole.generateHole(level, origin.getX(), origin.getY(), origin.getZ());
-            myHole.HoleGenerated = true;
-            myHole.setDirty();
-        }
+        // Vanilla's structure block and /place command pass the same position for both arguments.
+        return template.get().placeInWorld(level, pos, pos, new StructurePlaceSettings(), level.getRandom(), Block.UPDATE_CLIENTS);
     }
 
     @SubscribeEvent
@@ -80,18 +54,21 @@ public class TheHoleEvents {
 
         dispatcher.register(
             literal("makehole")
-                .requires(cs -> cs.hasPermission(2))
+                .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
                 .executes(ctx -> {
+                    ServerPlayer player = ctx.getSource().getPlayerOrException();
                     ServerLevel level = ctx.getSource().getLevel();
-                    TheHole myHole = TheHole.get(level);
-                    if (myHole.HoleGenerated) {
+                    if (level.dimension() != Level.OVERWORLD) {
+                        ctx.getSource().sendFailure(Component.literal("The Hole can only open in the Overworld."));
+                        return 0;
+                    }
+                    TheHole hole = TheHole.get(level);
+                    if (hole.holeGenerated) {
                         ctx.getSource().sendFailure(Component.literal("The Hole already exists in this world!"));
                         return 0;
                     }
-                    BlockPos pos = ctx.getSource().getPlayerOrException().blockPosition();
-                    myHole.generateHole(level, pos.getX(), pos.getY(), pos.getZ());
-                    myHole.HoleGenerated = true;
-                    myHole.setDirty();
+                    BlockPos pos = player.blockPosition();
+                    hole.generateHole(level, pos.getX(), pos.getZ());
                     ctx.getSource().sendSuccess(() -> Component.literal("The Hole has opened."), false);
                     return 1;
                 })
@@ -99,49 +76,39 @@ public class TheHoleEvents {
 
         dispatcher.register(
             literal("leveluphole")
-                .requires(cs -> cs.hasPermission(2))
+                .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
                 .executes(ctx -> {
-                    ServerLevel level = ctx.getSource().getLevel();
-                    TheHole myHole = TheHole.get(level);
-                    boolean success = myHole.levelUpHole(level);
-                    if (success) {
-                        myHole.setDirty();
-                        ctx.getSource().sendSuccess(() -> Component.literal("The Hole leveled up to " + myHole.holeLevel + "!"), false);
-                        return 1;
-                    } else {
-                        ctx.getSource().sendFailure(Component.literal("No handler exists for level " + (myHole.holeLevel + 1) + ". The Hole did not level up."));
+                    // The Hole lives in the Overworld, wherever the command is run from.
+                    ServerLevel level = ctx.getSource().getServer().overworld();
+                    TheHole hole = TheHole.get(level);
+                    if (!hole.holeGenerated) {
+                        ctx.getSource().sendFailure(Component.literal("The Hole hasn't opened yet."));
                         return 0;
                     }
+                    if (!hole.levelUpHole(level)) {
+                        ctx.getSource().sendFailure(Component.literal("No handler exists for level " + (hole.holeLevel + 1) + ". The Hole did not level up."));
+                        return 0;
+                    }
+                    ctx.getSource().sendSuccess(() -> Component.literal("The Hole leveled up to " + hole.holeLevel + "!"), false);
+                    return 1;
                 })
         );
 
         dispatcher.register(
             literal("placeholetemplate")
-                .requires(cs -> cs.hasPermission(2))
+                .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
                 .executes(ctx -> {
+                    ServerPlayer player = ctx.getSource().getPlayerOrException();
                     ServerLevel level = ctx.getSource().getLevel();
-                    BlockPos playerPos = ctx.getSource().getPlayerOrException().blockPosition();
-                    var look = ctx.getSource().getPlayerOrException().getLookAngle();
-                    int dx = (int) Math.round(look.x * 25);
-                    int dz = (int) Math.round(look.z * 25);
-                    BlockPos targetPos = playerPos.offset(dx, 0, dz);
+                    // 25 blocks in front of the player, at their feet level
+                    Vec3 look = player.getLookAngle();
+                    BlockPos targetPos = player.blockPosition().offset((int) Math.round(look.x * 25), 0, (int) Math.round(look.z * 25));
 
-                    var structureManager = level.getStructureManager();
-                    var id = ResourceLocation.fromNamespaceAndPath("thehole", "structure");
-                    var templateOpt = structureManager.get(id);
-                    if (templateOpt.isEmpty()) {
-                        ctx.getSource().sendFailure(Component.literal("Could not find structure.nbt!"));
+                    if (!placeTemplate(level, HOLE_TEMPLATE, targetPos)) {
+                        ctx.getSource().sendFailure(Component.literal("Could not find structure " + HOLE_TEMPLATE + " (expected at data/thehole/structure/structure.nbt)"));
                         return 0;
                     }
-                    templateOpt.get().placeInWorld(
-                        level,
-                        targetPos,
-                        BlockPos.ZERO,
-                        new net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings(),
-                        level.random,
-                        2
-                    );
-                    ctx.getSource().sendSuccess(() -> Component.literal("Placed structure.nbt at " + targetPos), false);
+                    ctx.getSource().sendSuccess(() -> Component.literal("Placed " + HOLE_TEMPLATE + " at " + targetPos.toShortString()), false);
                     return 1;
                 })
         );
