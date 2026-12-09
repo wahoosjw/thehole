@@ -1,8 +1,15 @@
 package com.opvi.theholekeepsgettingbigger;
 
+import com.opvi.theholekeepsgettingbigger.content.ModItems;
+import com.opvi.theholekeepsgettingbigger.content.ModRecipes;
+import com.opvi.theholekeepsgettingbigger.content.ModStructures;
+import com.opvi.theholekeepsgettingbigger.content.ModTriggers;
+import com.opvi.theholekeepsgettingbigger.content.TransformRecipe;
+import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Vec3i;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.gametest.framework.FunctionGameTestInstance;
 import net.minecraft.gametest.framework.GameTestHelper;
@@ -11,7 +18,16 @@ import net.minecraft.gametest.framework.TestEnvironmentDefinition;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.crafting.RecipeHolder;
+import net.minecraft.world.item.crafting.RecipeManager;
+import net.minecraft.world.item.crafting.SingleRecipeInput;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -23,6 +39,8 @@ import net.neoforged.neoforge.event.RegisterGameTestsEvent;
 import net.neoforged.neoforge.registries.DeferredHolder;
 import net.neoforged.neoforge.registries.DeferredRegister;
 
+import java.util.List;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 /**
@@ -38,12 +56,18 @@ public class TheHoleGameTests {
         TEST_FUNCTIONS.register("structure_places", () -> TheHoleGameTests::structurePlaces);
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> HOLE_OPENS_AND_GROWS =
         TEST_FUNCTIONS.register("hole_opens_and_grows", () -> TheHoleGameTests::holeOpensAndGrows);
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> CONTENT_LOADS =
+        TEST_FUNCTIONS.register("content_loads", () -> TheHoleGameTests::contentLoads);
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> HOLE_EVENT_TRIGGER =
+        TEST_FUNCTIONS.register("hole_event_trigger", () -> TheHoleGameTests::holeEventTrigger);
 
     @SubscribeEvent
     public static void registerTests(RegisterGameTestsEvent event) {
         Holder<TestEnvironmentDefinition<?>> environment = event.registerEnvironment(id("default"));
         event.registerTest(id("structure_places"), new FunctionGameTestInstance(STRUCTURE_PLACES.key(), testData(environment)));
         event.registerTest(id("hole_opens_and_grows"), new FunctionGameTestInstance(HOLE_OPENS_AND_GROWS.key(), testData(environment)));
+        event.registerTest(id("content_loads"), new FunctionGameTestInstance(CONTENT_LOADS.key(), testData(environment)));
+        event.registerTest(id("hole_event_trigger"), new FunctionGameTestInstance(HOLE_EVENT_TRIGGER.key(), testData(environment)));
     }
 
     private static TestData<Holder<TestEnvironmentDefinition<?>>> testData(Holder<TestEnvironmentDefinition<?>> environment) {
@@ -59,8 +83,8 @@ public class TheHoleGameTests {
     /** The mod's structure file is found and places all of its blocks. */
     private static void structurePlaces(GameTestHelper helper) {
         ServerLevel level = helper.getLevel();
-        StructureTemplate template = level.getStructureTemplateManager().get(TheHoleEvents.HOLE_TEMPLATE).orElse(null);
-        helper.assertTrue(template != null, TheHoleEvents.HOLE_TEMPLATE + " was not found");
+        StructureTemplate template = level.getStructureTemplateManager().get(ModStructures.CABIN).orElse(null);
+        helper.assertTrue(template != null, ModStructures.CABIN + " was not found");
         helper.assertValueEqual(template.getSize(), new Vec3i(9, 12, 13), "template size");
 
         BlockPos origin = helper.absolutePos(new BlockPos(2, 1, 2));
@@ -68,7 +92,7 @@ public class TheHoleGameTests {
         for (BlockPos pos : BlockPos.betweenClosed(origin, corner)) {
             level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
         }
-        helper.assertTrue(TheHoleEvents.placeTemplate(level, TheHoleEvents.HOLE_TEMPLATE, origin), "placeTemplate returned false");
+        helper.assertTrue(ModStructures.place(level, ModStructures.CABIN, origin), "placeTemplate returned false");
 
         int placed = 0;
         for (BlockPos pos : BlockPos.betweenClosed(origin, corner)) {
@@ -140,6 +164,48 @@ public class TheHoleGameTests {
         assertBlock(helper, bedrock, Blocks.BEDROCK, "bedrock inside the hole");
         assertBlock(helper, center.offset(TheHole.INITIAL_RADIUS + 2, 0, 0), Blocks.GRASS_BLOCK, "outside the expanded hole");
         assertBlock(helper, center.below(TheHole.INITIAL_RADIUS + 2), Blocks.STONE, "below the expanded hole");
+        helper.succeed();
+    }
+
+    /** Every example item, recipe, advancement and worldgen structure loads, and the transform recipe works. */
+    private static void contentLoads(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        MinecraftServer server = level.getServer();
+
+        helper.assertTrue(BuiltInRegistries.ITEM.containsKey(id("example_item")), "item thehole:example_item is registered");
+
+        RecipeManager recipes = server.getRecipeManager();
+        for (String recipe : List.of("example_item", "example_transform")) {
+            helper.assertTrue(recipes.byKey(ResourceKey.create(Registries.RECIPE, id(recipe))).isPresent(), "recipe thehole:" + recipe + " loaded");
+        }
+        SingleRecipeInput dirt = new SingleRecipeInput(new ItemStack(Items.DIRT));
+        Optional<RecipeHolder<TransformRecipe>> transform = recipes.getRecipeFor(ModRecipes.TRANSFORM.get(), dirt, level);
+        helper.assertTrue(transform.isPresent(), "dirt has a thehole:transform recipe");
+        helper.assertTrue(transform.get().value().assemble(dirt).is(ModItems.EXAMPLE_ITEM.get()), "dirt transforms into example_item");
+        helper.assertTrue(recipes.getRecipeFor(ModRecipes.TRANSFORM.get(), new SingleRecipeInput(new ItemStack(Items.STONE)), level).isEmpty(),
+            "stone has no thehole:transform recipe");
+
+        for (String advancement : List.of("root", "example_advancement")) {
+            helper.assertTrue(server.getAdvancements().get(id(advancement)) != null, "advancement thehole:" + advancement + " loaded");
+        }
+
+        helper.assertTrue(level.registryAccess().lookupOrThrow(Registries.STRUCTURE).get(ModStructures.EXAMPLE_STRUCTURE).isPresent(),
+            "worldgen structure thehole:example_structure loaded");
+        helper.assertTrue(level.registryAccess().lookupOrThrow(Registries.STRUCTURE_SET).get(ResourceKey.create(Registries.STRUCTURE_SET, id("example_structure"))).isPresent(),
+            "structure set thehole:example_structure loaded");
+        helper.succeed();
+    }
+
+    /** Firing thehole:hole_event grants example_advancement, but only for the "example" event. */
+    private static void holeEventTrigger(GameTestHelper helper) {
+        ServerPlayer player = (ServerPlayer) helper.makeMockServerPlayer(GameType.SURVIVAL);
+        AdvancementHolder advancement = helper.getLevel().getServer().getAdvancements().get(id("example_advancement"));
+        helper.assertTrue(advancement != null, "advancement thehole:example_advancement loaded");
+
+        ModTriggers.HOLE_EVENT.get().trigger(player, "some_other_event");
+        helper.assertFalse(player.getAdvancements().getOrStartProgress(advancement).isDone(), "a different event must not grant it");
+        ModTriggers.HOLE_EVENT.get().trigger(player, "example");
+        helper.assertTrue(player.getAdvancements().getOrStartProgress(advancement).isDone(), "the example event grants it");
         helper.succeed();
     }
 
