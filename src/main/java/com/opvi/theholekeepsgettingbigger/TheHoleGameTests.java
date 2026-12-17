@@ -59,6 +59,8 @@ public class TheHoleGameTests {
         TEST_FUNCTIONS.register("hole_opens_and_grows", () -> TheHoleGameTests::holeOpensAndGrows);
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> SHAFT_SWEEP_CLEARS =
         TEST_FUNCTIONS.register("shaft_sweep_clears", () -> TheHoleGameTests::shaftSweepClears);
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> HOLE_TICK_CYCLE =
+        TEST_FUNCTIONS.register("hole_tick_cycle", () -> TheHoleGameTests::holeTickCycle);
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> CONTENT_LOADS =
         TEST_FUNCTIONS.register("content_loads", () -> TheHoleGameTests::contentLoads);
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> HOLE_EVENT_TRIGGER =
@@ -70,6 +72,7 @@ public class TheHoleGameTests {
         event.registerTest(id("structure_places"), new FunctionGameTestInstance(STRUCTURE_PLACES.key(), testData(environment)));
         event.registerTest(id("hole_opens_and_grows"), new FunctionGameTestInstance(HOLE_OPENS_AND_GROWS.key(), testData(environment)));
         event.registerTest(id("shaft_sweep_clears"), new FunctionGameTestInstance(SHAFT_SWEEP_CLEARS.key(), testData(environment)));
+        event.registerTest(id("hole_tick_cycle"), new FunctionGameTestInstance(HOLE_TICK_CYCLE.key(), testData(environment)));
         event.registerTest(id("content_loads"), new FunctionGameTestInstance(CONTENT_LOADS.key(), testData(environment)));
         event.registerTest(id("hole_event_trigger"), new FunctionGameTestInstance(HOLE_EVENT_TRIGGER.key(), testData(environment)));
     }
@@ -146,6 +149,25 @@ public class TheHoleGameTests {
         hole.expandHole(level);
         helper.assertValueEqual(hole.holeRadiusX, TheHole.INITIAL_RADIUS + 1, "radius after one expansion");
         helper.assertValueEqual(hole.holeDepth, TheHole.INITIAL_RADIUS + 1, "depth after one expansion");
+        helper.assertValueEqual(hole.scanPhase, TheHole.SCAN_FLOOR, "an expansion starts a scan");
+
+        // With a small budget the scan takes many ticks. Save part-way through: the loaded copy must
+        // carry on from the same place and end up with the same queue.
+        int budget = TheHole.SCAN_CHECKS_PER_TICK;
+        TheHole.SCAN_CHECKS_PER_TICK = 50;
+        try {
+            hole.scanStep(level);
+            hole.scanStep(level);
+            helper.assertValueEqual(hole.scanPhase, TheHole.SCAN_FLOOR, "the scan is still on the floor after two small steps");
+            Tag midScan = TheHole.CODEC.encodeStart(NbtOps.INSTANCE, hole).getOrThrow();
+            TheHole resumed = TheHole.CODEC.parse(NbtOps.INSTANCE, midScan).getOrThrow();
+            helper.assertTrue(runScan(helper, hole) > 10, "a small budget spreads the scan over many ticks");
+            runScan(helper, resumed);
+            helper.assertValueEqual(List.copyOf(resumed.blocksToRemove), List.copyOf(hole.blocksToRemove),
+                "a scan resumed from a save queues the same blocks");
+        } finally {
+            TheHole.SCAN_CHECKS_PER_TICK = budget;
+        }
         helper.assertFalse(hole.blocksToRemove.isEmpty(), "expansion should queue blocks");
         helper.assertFalse(hole.blocksToRemove.contains(bedrock), "bedrock should never be queued");
 
@@ -219,6 +241,41 @@ public class TheHoleGameTests {
         helper.succeed();
     }
 
+    /**
+     * Driven only by its tick, the hole goes through two full cycles (wait, expand, scan, remove,
+     * sweep), never scans and removes at the same time, and ends up dug out to its new size.
+     */
+    private static void holeTickCycle(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        TheHole hole = new TheHole();
+        BlockPos center = helper.absolutePos(new BlockPos(12, 10, 12));
+        for (BlockPos pos : BlockPos.betweenClosed(center.offset(-10, -10, -10), center.offset(10, 0, 10))) {
+            level.setBlock(pos, Blocks.STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+        }
+        for (BlockPos pos : BlockPos.betweenClosed(center.offset(-10, 1, -10), center.offset(10, 12, 10))) {
+            level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+        }
+        hole.generateHoleAt(level, center);
+
+        int target = TheHole.INITIAL_RADIUS + 2;
+        int ticks = 0;
+        while (!(hole.holeRadiusX == target && hole.scanPhase == TheHole.SCAN_NONE
+                && hole.blocksToRemove.isEmpty() && hole.sweepCursor < 0)) {
+            helper.assertTrue(ticks++ < 5 * TheHole.EXPAND_INTERVAL_TICKS, "two expansions should finish within "
+                + 5 * TheHole.EXPAND_INTERVAL_TICKS + " ticks; radius is " + hole.holeRadiusX);
+            boolean scanning = hole.scanPhase != TheHole.SCAN_NONE;
+            int queued = hole.blocksToRemove.size();
+            hole.tick(level);
+            helper.assertFalse(scanning && hole.blocksToRemove.size() < queued, "blocks were removed while the scan was still running");
+        }
+        helper.assertTrue(ticks > 2 * TheHole.EXPAND_INTERVAL_TICKS, "each expansion should wait its interval, but two took " + ticks + " ticks");
+        assertAir(helper, center.offset(target, 0, 0), "the edge after two expansions");
+        assertAir(helper, center.below(target), "the floor after two expansions");
+        assertBlock(helper, center.offset(target + 1, 0, 0), Blocks.STONE, "just outside the hole");
+        assertBlock(helper, center.below(target + 1), Blocks.STONE, "just below the floor");
+        helper.succeed();
+    }
+
     /** Every example item, recipe, advancement and worldgen structure loads, and the transform recipe works. */
     private static void contentLoads(GameTestHelper helper) {
         ServerLevel level = helper.getLevel();
@@ -259,6 +316,17 @@ public class TheHoleGameTests {
         ModTriggers.HOLE_EVENT.get().trigger(player, "example");
         helper.assertTrue(player.getAdvancements().getOrStartProgress(advancement).isDone(), "the example event grants it");
         helper.succeed();
+    }
+
+    /** Runs an expansion's scan to the end, as the hole's tick would over the next few ticks. Returns the steps taken. */
+    private static int runScan(GameTestHelper helper, TheHole hole) {
+        int steps = 0;
+        while (hole.scanPhase != TheHole.SCAN_NONE) {
+            helper.assertTrue(steps < 100_000, "the expansion scan should finish");
+            hole.scanStep(helper.getLevel());
+            steps++;
+        }
+        return steps;
     }
 
     private static void assertAir(GameTestHelper helper, BlockPos absolutePos, String what) {

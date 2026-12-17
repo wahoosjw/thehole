@@ -23,6 +23,7 @@ public class TheHoleKeepsGettingBigger {
         ModRecipes.SERIALIZERS.register(modEventBus);
         ModRecipes.BOOK_CATEGORIES.register(modEventBus);
         ModTriggers.TRIGGERS.register(modEventBus);
+        TheHole.TICKET_TYPES.register(modEventBus);
         TheHoleGameTests.TEST_FUNCTIONS.register(modEventBus);
         LOGGER.info("The Hole Keeps Getting Bigger mod loaded!");
     }
