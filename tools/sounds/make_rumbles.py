@@ -80,16 +80,42 @@ def thud(t, at, rng, f_start=70.0, f_end=26.0, length=0.7):
     return body + 0.5 * norm(dirt) * on
 
 
-def crunches(t, rng, count, start, mean_gap, amp_from, amp_to):
-    """Rocks cracking and grinding: short bursts of filtered noise, thinning out over time."""
+def slips(t, rng, start, until, mean_gap, length):
+    """Stick-slip surges: irregular swells of pressure that come closer together until `until`."""
+    out = np.zeros_like(t)
+    when = start
+    while when < until:
+        progress = when / until
+        when += rng.exponential(mean_gap * (1.2 - 0.8 * progress))
+        size = rng.uniform(0.4, 1.0) * (0.4 + 0.6 * progress)
+        local = np.clip(t - when, 0, None)
+        dur = length * rng.uniform(0.6, 2.0)
+        out += size * (t >= when) * (local / dur) * np.exp(1 - local / dur)
+    return out / max(1.0, out.max())
+
+
+def slump(t, at, rng):
+    """A huge mass of rock dropping a little: a dull, unpitched whump with a long, ragged tail."""
+    local = np.clip(t - at, 0, None)
+    on = t >= at
+    attack = np.clip(local / 0.025, 0, 1)
+    low = band(brown(len(t), rng), 20, 120) * np.exp(-local / 0.45)
+    mid = roar(len(t), rng) * np.exp(-local / 0.3) * wobble(len(t), rng, 12, 0.5)
+    crack = band(rng.standard_normal(len(t)), 120, 900) * np.exp(-local / 0.05)
+    return (norm(low * on) + 0.9 * norm(mid * on) + 0.35 * norm(crack * on)) * attack
+
+
+def crunches(t, rng, count, start, mean_gap, amp_from, amp_to, deep=False):
+    """Rocks cracking and grinding: short bursts of filtered noise, thinning out over time.
+    deep=True makes them the low, heavy knocks of big rocks shifting rather than stones snapping."""
     out = np.zeros_like(t)
     when = start
     for i in range(count):
         when += rng.exponential(mean_gap)
         if when >= t[-1] - 0.1:
             break
-        center = rng.uniform(300, 2200)
-        length = rng.uniform(0.015, 0.09)
+        center = rng.uniform(90, 400) if deep else rng.uniform(300, 2200)
+        length = rng.uniform(0.04, 0.2) if deep else rng.uniform(0.015, 0.09)
         n = int(length * 6 * SR)
         i0 = int(when * SR)
         grain = band(rng.standard_normal(n), center * 0.6, center * 1.6)
@@ -138,31 +164,30 @@ def make_open(seed):
 
 
 def make_resume(seed):
-    """Something deep gives way: a groan that builds, a heavy lurch, then settling rock."""
+    """Something deep gives way: grinding rock that builds, a heavy lurch, then settling rock."""
     rng = np.random.default_rng(seed)
     t = times(5.0)
-    swell = np.clip(t / 1.8, 0, 1) ** 2 * np.exp(-np.clip(t - 2.0, 0, None) / 1.1)
-    # The groan: a low, slightly wavering buzz, rounded off and overdriven so it grinds.
-    freq = 36 + 5 * t / t[-1] + 2.5 * band(rng.standard_normal(len(t)), 0, 3) / 0.05
-    freq = np.clip(freq, 28, 52)
-    phase = 2 * np.pi * np.cumsum(freq) / SR
-    groan = sum(np.sin(k * phase) / k for k in range(1, 9))
-    groan = band(np.tanh(4.0 * groan), 20, 600) * swell
+    lurch = 1.8 + rng.uniform(-0.1, 0.1)
+    # Pressure building: rises until the lurch, then dies away as the rock settles.
+    build = np.clip(t / lurch, 0, 1) ** 2
+    settle = np.exp(-np.clip(t - lurch, 0, None) / 1.0)
+    swell = build * settle
+    # Rock grinding on rock: deep noise that sticks and slips in irregular surges, getting
+    # faster and stronger as the pressure builds. All noise, no pitch, so it reads as earth.
+    surges = slips(t, rng, 0.05, lurch, 0.22, 0.06)
+    grind = roar(len(t), rng) * (0.25 + surges) * swell
     rumble = band(brown(len(t), rng), 18, 160) * wobble(len(t), rng, 6, 0.6)
     body = roar(len(t), rng) * wobble(len(t), rng, 3, 0.4)
-    lurch = 1.8 + rng.uniform(-0.1, 0.1)
-    hit = thud(t, lurch, rng, 80.0, 24.0, 0.9)
     mix = (
-        0.5 * norm(groan)
-        + 1.0 * grit(groan, 2.0) * swell / max(swell)
-        + 0.4 * norm(rumble) * (0.3 + swell)
-        + 0.9 * grit(rumble, 5.0) * (0.3 + swell)
-        + 0.8 * body * (0.2 + swell)
-        + 0.6 * hit
-        + 1.0 * grit(hit, 3.0)
-        + crunches(t, rng, 8, 0.3, 0.25, 0.03, 0.05)
-        + crunches(t, rng, 20, lurch, 0.12, 0.15, 0.02)
-        + 0.04 * trickle(t, rng, lurch + 0.3, 1.4)
+        1.2 * norm(grind)
+        + 0.5 * norm(rumble) * (0.3 + swell)
+        + 0.8 * grit(rumble, 5.0) * (0.3 + swell)
+        + 0.6 * body * (0.15 + swell)
+        + 1.2 * slump(t, lurch, rng)
+        + crunches(t, rng, 10, 0.4, 0.2, 0.04, 0.12, deep=True)
+        + crunches(t, rng, 25, lurch, 0.1, 0.35, 0.04, deep=True)
+        + crunches(t, rng, 10, lurch + 0.1, 0.25, 0.06, 0.01)
+        + 0.03 * trickle(t, rng, lurch + 0.3, 1.4)
     )
     return finish(mix)
 
