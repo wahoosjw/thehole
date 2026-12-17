@@ -15,6 +15,7 @@ import net.minecraft.gametest.framework.FunctionGameTestInstance;
 import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.gametest.framework.TestData;
 import net.minecraft.gametest.framework.TestEnvironmentDefinition;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.Identifier;
@@ -56,6 +57,8 @@ public class TheHoleGameTests {
         TEST_FUNCTIONS.register("structure_places", () -> TheHoleGameTests::structurePlaces);
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> HOLE_OPENS_AND_GROWS =
         TEST_FUNCTIONS.register("hole_opens_and_grows", () -> TheHoleGameTests::holeOpensAndGrows);
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> SHAFT_SWEEP_CLEARS =
+        TEST_FUNCTIONS.register("shaft_sweep_clears", () -> TheHoleGameTests::shaftSweepClears);
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> CONTENT_LOADS =
         TEST_FUNCTIONS.register("content_loads", () -> TheHoleGameTests::contentLoads);
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> HOLE_EVENT_TRIGGER =
@@ -66,6 +69,7 @@ public class TheHoleGameTests {
         Holder<TestEnvironmentDefinition<?>> environment = event.registerEnvironment(id("default"));
         event.registerTest(id("structure_places"), new FunctionGameTestInstance(STRUCTURE_PLACES.key(), testData(environment)));
         event.registerTest(id("hole_opens_and_grows"), new FunctionGameTestInstance(HOLE_OPENS_AND_GROWS.key(), testData(environment)));
+        event.registerTest(id("shaft_sweep_clears"), new FunctionGameTestInstance(SHAFT_SWEEP_CLEARS.key(), testData(environment)));
         event.registerTest(id("content_loads"), new FunctionGameTestInstance(CONTENT_LOADS.key(), testData(environment)));
         event.registerTest(id("hole_event_trigger"), new FunctionGameTestInstance(HOLE_EVENT_TRIGGER.key(), testData(environment)));
     }
@@ -151,6 +155,12 @@ public class TheHoleGameTests {
         helper.assertValueEqual(loaded.holeRadiusX, hole.holeRadiusX, "loaded radius");
         helper.assertValueEqual(loaded.center(), hole.center(), "loaded centre");
         helper.assertValueEqual(loaded.blocksPerTick, hole.blocksPerTick, "loaded blocksPerTick");
+        helper.assertValueEqual(hole.sweepCursor, 0, "an expansion schedules a shaft sweep");
+        helper.assertValueEqual(loaded.sweepCursor, hole.sweepCursor, "loaded sweepCursor");
+        CompoundTag oldSave = new CompoundTag();
+        oldSave.putBoolean("needsShaftClear", true);
+        helper.assertValueEqual(TheHole.CODEC.parse(NbtOps.INSTANCE, oldSave).getOrThrow().sweepCursor, 0,
+            "a save from before the gradual sweep still runs its pending sweep");
         helper.assertValueEqual(java.util.List.copyOf(loaded.blocksToRemove), java.util.List.copyOf(hole.blocksToRemove), "loaded queue (in order)");
 
         int ticks = 0;
@@ -164,6 +174,48 @@ public class TheHoleGameTests {
         assertBlock(helper, bedrock, Blocks.BEDROCK, "bedrock inside the hole");
         assertBlock(helper, center.offset(TheHole.INITIAL_RADIUS + 2, 0, 0), Blocks.GRASS_BLOCK, "outside the expanded hole");
         assertBlock(helper, center.below(TheHole.INITIAL_RADIUS + 2), Blocks.STONE, "below the expanded hole");
+        helper.succeed();
+    }
+
+    /**
+     * The shaft sweep removes blocks that end up inside the hole (above the surface and down in the pit),
+     * while leaving bedrock and everything outside the hole alone.
+     */
+    private static void shaftSweepClears(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        TheHole hole = new TheHole();
+        BlockPos center = helper.absolutePos(new BlockPos(12, 10, 12));
+        for (BlockPos pos : BlockPos.betweenClosed(center.offset(-8, -8, -8), center.offset(8, 0, 8))) {
+            level.setBlock(pos, Blocks.STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+        }
+        for (BlockPos pos : BlockPos.betweenClosed(center.offset(-8, 1, -8), center.offset(8, 40, 8))) {
+            level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+        }
+        hole.generateHoleAt(level, center);
+
+        // Things that land in the hole after it was dug, plus bedrock and a block just outside it.
+        List<BlockPos> strays = List.of(center.below(2), center.offset(-3, -4, 2), center.above(3), center.offset(4, 30, -1));
+        for (BlockPos pos : strays) {
+            level.setBlock(pos, Blocks.SAND.defaultBlockState(), Block.UPDATE_CLIENTS);
+        }
+        BlockPos bedrock = center.offset(1, -3, 0);
+        level.setBlock(bedrock, Blocks.BEDROCK.defaultBlockState(), Block.UPDATE_CLIENTS);
+        BlockPos outside = center.offset(TheHole.INITIAL_RADIUS + 2, 5, 0);
+        level.setBlock(outside, Blocks.COBBLESTONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+
+        hole.sweepCursor = 0;
+        int ticks = 0;
+        while (hole.sweepCursor >= 0 && ticks < 1000) {
+            hole.sweepStep(level);
+            ticks++;
+        }
+        helper.assertValueEqual(hole.sweepCursor, -1, "the sweep finishes");
+        for (BlockPos pos : strays) {
+            assertAir(helper, pos, "a stray block inside the hole");
+        }
+        assertBlock(helper, bedrock, Blocks.BEDROCK, "bedrock inside the hole");
+        assertBlock(helper, outside, Blocks.COBBLESTONE, "a block outside the hole");
+        assertBlock(helper, center.below(TheHole.INITIAL_RADIUS + 1), Blocks.STONE, "below the floor");
         helper.succeed();
     }
 

@@ -3,6 +3,7 @@ package com.opvi.theholekeepsgettingbigger;
 import com.mojang.logging.LogUtils;
 import com.mojang.serialization.Codec;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
@@ -11,6 +12,8 @@ import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.level.saveddata.SavedDataType;
@@ -44,6 +47,13 @@ public class TheHole extends SavedData {
      * into the hole, and is much faster when removing thousands of blocks.
      */
     private static final int SET_BLOCK_FLAGS = Block.UPDATE_CLIENTS;
+    /**
+     * The shaft sweep's budget per tick, in 16x16x16 chunk sections that hold blocks (up to 4,096
+     * block checks each). Sections that are all air, or in chunks that aren't loaded, cost almost
+     * nothing and are skipped, up to {@link #SWEEP_SKIPS_PER_TICK} of them a tick.
+     */
+    private static final int SWEEP_SECTIONS_PER_TICK = 8;
+    private static final int SWEEP_SKIPS_PER_TICK = 1024;
 
     public static final Codec<TheHole> CODEC = CompoundTag.CODEC.xmap(TheHole::fromTag, TheHole::toTag);
     public static final SavedDataType<TheHole> TYPE = new SavedDataType<>(
@@ -62,7 +72,11 @@ public class TheHole extends SavedData {
     public int rateX = 1;
     public int rateY = 1;
     public int rateZ = 1;
-    public boolean needsShaftClear = false;
+    /**
+     * Progress of the shaft sweep that runs after each expansion: the index of the next chunk
+     * section to check, or -1 when no sweep is running. See {@link #sweepStep}.
+     */
+    public int sweepCursor = -1;
     /** Ticks since the last expansion finished. Saved, so a restart doesn't reset the timer. */
     public int tickCounter = 0;
     /** How many queued blocks to remove each tick. Set at each expansion so the queue drains in about one interval. */
@@ -101,13 +115,15 @@ public class TheHole extends SavedData {
 
         if (!blocksToRemove.isEmpty()) {
             removeQueuedBlocks(level);
-        } else if (needsShaftClear) {
-            clearShaft(level);
-            needsShaftClear = false;
-            tickCounter = 0;
-        } else if (++tickCounter >= EXPAND_INTERVAL_TICKS) {
-            expandHole(level);
-            tickCounter = 0;
+        } else {
+            // The sweep runs during the wait before the next expansion, so it doesn't slow the hole down.
+            if (sweepCursor >= 0) {
+                sweepStep(level);
+            }
+            if (++tickCounter >= EXPAND_INTERVAL_TICKS && sweepCursor < 0) {
+                expandHole(level);
+                tickCounter = 0;
+            }
         }
         setDirty();
     }
@@ -192,22 +208,18 @@ public class TheHole extends SavedData {
         carve(level);
 
         holeGenerated = true;
-        needsShaftClear = false;
+        sweepCursor = -1;
         tickCounter = 0;
         setDirty();
         runLevelHandler(level, center);
     }
 
     /**
-     * Sweeps the whole hole again after an expansion, catching anything that ended up inside it
-     * (blocks placed by players, falling blocks, and so on).
+     * Removes every removable block inside the hole's current outline, from its floor to the top of
+     * the shaft, all at once. Only for the small initial pit: for a big hole this takes far too long
+     * for one tick, so expansions use the gradual {@link #sweepStep} instead.
      */
-    public void clearShaft(ServerLevel level) {
-        carve(level);
-    }
-
-    /** Removes every removable block inside the hole's current outline, from its floor to the top of the shaft. */
-    private void carve(ServerLevel level) {
+    void carve(ServerLevel level) {
         int bottomY = Math.max(level.getMinY(), holeY - holeDepth);
         int topY = Math.min(level.getMaxY(), holeY + CLEAR_HEIGHT_ABOVE);
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
@@ -271,8 +283,84 @@ public class TheHole extends SavedData {
         }
 
         blocksPerTick = Math.max(1, (blocksToRemove.size() + EXPAND_INTERVAL_TICKS - 1) / EXPAND_INTERVAL_TICKS);
-        needsShaftClear = true;
+        sweepCursor = 0; // starts once the queue has drained
         setDirty();
+    }
+
+    /**
+     * Does one tick's share of the shaft sweep, which goes over the whole hole after each expansion
+     * and removes anything that ended up inside it (blocks placed by players, falling sand, and so on).
+     * <p>
+     * It walks the chunk sections overlapping the hole, one chunk column at a time from the floor up,
+     * and stops for the tick after {@link #SWEEP_SECTIONS_PER_TICK} sections that hold blocks.
+     * Sections that are all air (most of a dug-out hole) and chunks that aren't loaded are skipped.
+     * Nothing can change in an unloaded chunk, and the expansion queue loads the ones it needs.
+     * Sets {@link #sweepCursor} to -1 when the sweep is done.
+     */
+    public void sweepStep(ServerLevel level) {
+        int bottomY = Math.max(level.getMinY(), holeY - holeDepth);
+        int topY = Math.min(level.getMaxY(), holeY + CLEAR_HEIGHT_ABOVE);
+        int minChunkX = SectionPos.blockToSectionCoord(holeX - holeRadiusX);
+        int minChunkZ = SectionPos.blockToSectionCoord(holeZ - holeRadiusZ);
+        int chunksX = SectionPos.blockToSectionCoord(holeX + holeRadiusX) - minChunkX + 1;
+        int chunksZ = SectionPos.blockToSectionCoord(holeZ + holeRadiusZ) - minChunkZ + 1;
+        int minSectionY = SectionPos.blockToSectionCoord(bottomY);
+        int sectionsY = SectionPos.blockToSectionCoord(topY) - minSectionY + 1;
+        int total = chunksX * chunksZ * sectionsY;
+
+        int scanned = 0;
+        int skipped = 0;
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        while (sweepCursor >= 0 && sweepCursor < total
+                && scanned < SWEEP_SECTIONS_PER_TICK && skipped < SWEEP_SKIPS_PER_TICK) {
+            int chunkIndex = sweepCursor / sectionsY;
+            int sectionY = minSectionY + sweepCursor % sectionsY;
+            int chunkX = minChunkX + chunkIndex % chunksX;
+            int chunkZ = minChunkZ + chunkIndex / chunksX;
+            sweepCursor++;
+
+            LevelChunk chunk = level.getChunkSource().getChunkNow(chunkX, chunkZ);
+            if (chunk == null) {
+                // Skip the rest of this chunk column in one go.
+                sweepCursor = (chunkIndex + 1) * sectionsY;
+                skipped++;
+                continue;
+            }
+            LevelChunkSection section = chunk.getSection(level.getSectionIndexFromSectionY(sectionY));
+            if (section.hasOnlyAir()) {
+                skipped++;
+                continue;
+            }
+            scanned++;
+            sweepSection(level, section, chunkX, sectionY, chunkZ, bottomY, topY, pos);
+        }
+        if (sweepCursor >= total) {
+            sweepCursor = -1;
+        }
+        setDirty();
+    }
+
+    /** Removes the removable blocks of one chunk section that are inside the hole and between bottomY and topY. */
+    private void sweepSection(ServerLevel level, LevelChunkSection section, int chunkX, int sectionY, int chunkZ,
+                              int bottomY, int topY, BlockPos.MutableBlockPos pos) {
+        int baseX = SectionPos.sectionToBlockCoord(chunkX);
+        int baseY = SectionPos.sectionToBlockCoord(sectionY);
+        int baseZ = SectionPos.sectionToBlockCoord(chunkZ);
+        int fromY = Math.max(bottomY, baseY) - baseY;
+        int toY = Math.min(topY, baseY + 15) - baseY;
+        for (int lx = 0; lx < 16; lx++) {
+            for (int lz = 0; lz < 16; lz++) {
+                if (!isInside(baseX + lx - holeX, baseZ + lz - holeZ, holeRadiusX, holeRadiusZ)) continue;
+                for (int ly = fromY; ly <= toY; ly++) {
+                    BlockState state = section.getBlockState(lx, ly, lz);
+                    if (state.isAir()) continue;
+                    pos.set(baseX + lx, baseY + ly, baseZ + lz);
+                    if (state.getDestroySpeed(level, pos) >= 0) {
+                        level.setBlock(pos, Blocks.AIR.defaultBlockState(), SET_BLOCK_FLAGS);
+                    }
+                }
+            }
+        }
     }
 
     /** Removes up to {@link #blocksPerTick} queued blocks. */
@@ -322,7 +410,8 @@ public class TheHole extends SavedData {
         data.holeY = tag.getIntOr("holeY", 0);
         data.holeZ = tag.getIntOr("holeZ", 0);
         data.holeLevel = tag.getIntOr("holeLevel", 0);
-        data.needsShaftClear = tag.getBooleanOr("needsShaftClear", false);
+        // Saves from before the gradual sweep stored a needsShaftClear flag instead of a cursor.
+        data.sweepCursor = tag.getIntOr("sweepCursor", tag.getBooleanOr("needsShaftClear", false) ? 0 : -1);
         data.tickCounter = tag.getIntOr("tickCounter", 0);
         data.blocksPerTick = tag.getIntOr("blocksPerTick", 1);
         data.lastSeenDay = tag.getLongOr("lastSeenDay", -1L);
@@ -346,7 +435,7 @@ public class TheHole extends SavedData {
         tag.putInt("holeY", holeY);
         tag.putInt("holeZ", holeZ);
         tag.putInt("holeLevel", holeLevel);
-        tag.putBoolean("needsShaftClear", needsShaftClear);
+        tag.putInt("sweepCursor", sweepCursor);
         tag.putInt("tickCounter", tickCounter);
         tag.putInt("blocksPerTick", blocksPerTick);
         tag.putLong("lastSeenDay", lastSeenDay);
