@@ -21,6 +21,7 @@
     }
   },
   "rewards": {
-    "experience": 10
+    "experience": 10,
+    "function": "thehole:flags/example"
   }
 }

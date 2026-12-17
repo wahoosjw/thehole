@@ -6,8 +6,11 @@ import com.opvi.theholekeepsgettingbigger.content.ModStructures;
 import com.opvi.theholekeepsgettingbigger.content.ModTriggers;
 import com.opvi.theholekeepsgettingbigger.content.TransformRecipe;
 import net.minecraft.advancements.AdvancementHolder;
+import net.minecraft.commands.CommandSource;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.Vec3i;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
@@ -16,6 +19,7 @@ import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.gametest.framework.TestData;
 import net.minecraft.gametest.framework.TestEnvironmentDefinition;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.Identifier;
@@ -23,13 +27,19 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.crafting.RecipeHolder;
 import net.minecraft.world.item.crafting.RecipeManager;
 import net.minecraft.world.item.crafting.SingleRecipeInput;
+import net.minecraft.server.level.Ticket;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.TicketStorage;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.Rotation;
@@ -40,9 +50,12 @@ import net.neoforged.neoforge.event.RegisterGameTestsEvent;
 import net.neoforged.neoforge.registries.DeferredHolder;
 import net.neoforged.neoforge.registries.DeferredRegister;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * In-game tests. Run them with {@code ./gradlew runGameTestServer}, or with {@code /test runall} in a dev client.
@@ -56,15 +69,27 @@ public class TheHoleGameTests {
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> STRUCTURE_PLACES =
         TEST_FUNCTIONS.register("structure_places", () -> TheHoleGameTests::structurePlaces);
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> HOLE_OPENS_AND_GROWS =
-        TEST_FUNCTIONS.register("hole_opens_and_grows", () -> TheHoleGameTests::holeOpensAndGrows);
+        TEST_FUNCTIONS.register("hole_opens_and_grows", () -> withSettings(TheHoleGameTests::holeOpensAndGrows));
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> SHAFT_SWEEP_CLEARS =
-        TEST_FUNCTIONS.register("shaft_sweep_clears", () -> TheHoleGameTests::shaftSweepClears);
+        TEST_FUNCTIONS.register("shaft_sweep_clears", () -> withSettings(TheHoleGameTests::shaftSweepClears));
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> HOLE_TICK_CYCLE =
-        TEST_FUNCTIONS.register("hole_tick_cycle", () -> TheHoleGameTests::holeTickCycle);
+        TEST_FUNCTIONS.register("hole_tick_cycle", () -> withSettings(TheHoleGameTests::holeTickCycle));
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> CONTENT_LOADS =
         TEST_FUNCTIONS.register("content_loads", () -> TheHoleGameTests::contentLoads);
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> HOLE_EVENT_TRIGGER =
         TEST_FUNCTIONS.register("hole_event_trigger", () -> TheHoleGameTests::holeEventTrigger);
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> STOP_PARSING =
+        TEST_FUNCTIONS.register("stop_parsing", () -> withSettings(TheHoleGameTests::stopParsing));
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> HOLE_STOPS_FOR_FLAGS =
+        TEST_FUNCTIONS.register("hole_stops_for_flags", () -> withSettings(TheHoleGameTests::holeStopsForFlags));
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> DIG_LOADED_ONLY =
+        TEST_FUNCTIONS.register("dig_loaded_only", () -> withSettings(TheHoleGameTests::digLoadedOnly));
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> CHUNK_LOAD_CATCH_UP =
+        TEST_FUNCTIONS.register("chunk_load_catch_up", () -> TheHoleGameTests::chunkLoadCatchUp);
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> FLAG_COMMANDS =
+        TEST_FUNCTIONS.register("flag_commands", () -> withSettings(TheHoleGameTests::flagCommands));
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> CATCH_UP_DIGS =
+        TEST_FUNCTIONS.register("catch_up_digs", () -> withSettings(TheHoleGameTests::catchUpDigs));
 
     @SubscribeEvent
     public static void registerTests(RegisterGameTestsEvent event) {
@@ -75,12 +100,42 @@ public class TheHoleGameTests {
         event.registerTest(id("hole_tick_cycle"), new FunctionGameTestInstance(HOLE_TICK_CYCLE.key(), testData(environment)));
         event.registerTest(id("content_loads"), new FunctionGameTestInstance(CONTENT_LOADS.key(), testData(environment)));
         event.registerTest(id("hole_event_trigger"), new FunctionGameTestInstance(HOLE_EVENT_TRIGGER.key(), testData(environment)));
+        event.registerTest(id("stop_parsing"), new FunctionGameTestInstance(STOP_PARSING.key(), testData(environment)));
+        event.registerTest(id("hole_stops_for_flags"), new FunctionGameTestInstance(HOLE_STOPS_FOR_FLAGS.key(), testData(environment)));
+        event.registerTest(id("dig_loaded_only"), new FunctionGameTestInstance(DIG_LOADED_ONLY.key(), testData(environment)));
+        // Waits for a chunk to generate, which the test server doesn't slow down for: allow plenty of ticks.
+        event.registerTest(id("chunk_load_catch_up"), new FunctionGameTestInstance(CHUNK_LOAD_CATCH_UP.key(), testData(environment, 6000)));
+        event.registerTest(id("flag_commands"), new FunctionGameTestInstance(FLAG_COMMANDS.key(), testData(environment)));
+        event.registerTest(id("catch_up_digs"), new FunctionGameTestInstance(CATCH_UP_DIGS.key(), testData(environment)));
     }
 
     private static TestData<Holder<TestEnvironmentDefinition<?>>> testData(Holder<TestEnvironmentDefinition<?>> environment) {
+        return testData(environment, 100);
+    }
+
+    private static TestData<Holder<TestEnvironmentDefinition<?>>> testData(Holder<TestEnvironmentDefinition<?>> environment, int maxTicks) {
         // An empty arena with plenty of padding: each test builds what it needs.
         return new TestData<>(environment, Level.OVERWORLD, Identifier.withDefaultNamespace("empty"),
-            100, 0, true, Rotation.NONE, false, 1, 1, false, 24);
+            maxTicks, 0, true, Rotation.NONE, false, 1, 1, false, 24);
+    }
+
+    /** The settings the hole tests run with, whatever the world's config file says: no stops. */
+    private static final int INTERVAL = 200;
+    private static final HoleConfig.Settings TEST_SETTINGS = new HoleConfig.Settings(INTERVAL, 128, List.of());
+
+    /**
+     * Runs a test with {@link #TEST_SETTINGS} (or what the test sets) in place of the config file. Tests
+     * run their whole body in one call, so the override never leaks into another test or the real hole.
+     */
+    private static Consumer<GameTestHelper> withSettings(Consumer<GameTestHelper> test) {
+        return helper -> {
+            HoleConfig.override = TEST_SETTINGS;
+            try {
+                test.accept(helper);
+            } finally {
+                HoleConfig.override = null;
+            }
+        };
     }
 
     private static Identifier id(String path) {
@@ -190,7 +245,7 @@ public class TheHoleGameTests {
             hole.removeQueuedBlocks(level);
             ticks++;
         }
-        helper.assertTrue(ticks <= TheHole.EXPAND_INTERVAL_TICKS, "queue should drain within one interval, took " + ticks + " ticks");
+        helper.assertTrue(ticks <= INTERVAL, "queue should drain within one interval, took " + ticks + " ticks");
         assertAir(helper, center.offset(TheHole.INITIAL_RADIUS + 1, 0, 0), "the new ring");
         assertAir(helper, center.below(TheHole.INITIAL_RADIUS + 1), "the new floor");
         assertBlock(helper, bedrock, Blocks.BEDROCK, "bedrock inside the hole");
@@ -261,14 +316,14 @@ public class TheHoleGameTests {
         int ticks = 0;
         while (!(hole.holeRadiusX == target && hole.scanPhase == TheHole.SCAN_NONE
                 && hole.blocksToRemove.isEmpty() && hole.sweepCursor < 0)) {
-            helper.assertTrue(ticks++ < 5 * TheHole.EXPAND_INTERVAL_TICKS, "two expansions should finish within "
-                + 5 * TheHole.EXPAND_INTERVAL_TICKS + " ticks; radius is " + hole.holeRadiusX);
+            helper.assertTrue(ticks++ < 5 * INTERVAL, "two expansions should finish within "
+                + 5 * INTERVAL + " ticks; radius is " + hole.holeRadiusX);
             boolean scanning = hole.scanPhase != TheHole.SCAN_NONE;
             int queued = hole.blocksToRemove.size();
             hole.tick(level);
             helper.assertFalse(scanning && hole.blocksToRemove.size() < queued, "blocks were removed while the scan was still running");
         }
-        helper.assertTrue(ticks > 2 * TheHole.EXPAND_INTERVAL_TICKS, "each expansion should wait its interval, but two took " + ticks + " ticks");
+        helper.assertTrue(ticks > 2 * INTERVAL, "each expansion should wait its interval, but two took " + ticks + " ticks");
         assertAir(helper, center.offset(target, 0, 0), "the edge after two expansions");
         assertAir(helper, center.below(target), "the floor after two expansions");
         assertBlock(helper, center.offset(target + 1, 0, 0), Blocks.STONE, "just outside the hole");
@@ -316,6 +371,255 @@ public class TheHoleGameTests {
         ModTriggers.HOLE_EVENT.get().trigger(player, "example");
         helper.assertTrue(player.getAdvancements().getOrStartProgress(advancement).isDone(), "the example event grants it");
         helper.succeed();
+    }
+
+    /** Stops in the config parse as expected, and invalid ones are rejected. */
+    private static void stopParsing(GameTestHelper helper) {
+        helper.assertValueEqual(HoleConfig.parseStop("16: example"), new HoleConfig.Stop(16, List.of("example")), "one flag");
+        helper.assertValueEqual(HoleConfig.parseStop(" 40 :found_the_map,  ch2.done "),
+            new HoleConfig.Stop(40, List.of("found_the_map", "ch2.done")), "two flags, extra spaces");
+        for (String bad : List.of("16", "16:", "x: a", "0: a", "-3: a", "16: A", "16: a,,b", "16: has space")) {
+            helper.assertTrue(HoleConfig.parseStop(bad) == null, "\"" + bad + "\" should be rejected");
+        }
+        List<HoleConfig.Stop> stops = HoleConfig.parseStops(List.of("64: c", "nonsense", "16: a, b"));
+        helper.assertValueEqual(stops, List.of(new HoleConfig.Stop(16, List.of("a", "b")), new HoleConfig.Stop(64, List.of("c"))),
+            "invalid stops skipped, sorted by radius");
+        helper.succeed();
+    }
+
+    /**
+     * The hole grows up to a stop and waits there until every one of its flags is set, then carries on
+     * to the next. Its flags and stop survive a save.
+     */
+    private static void holeStopsForFlags(GameTestHelper helper) {
+        HoleConfig.override = new HoleConfig.Settings(1, 128, List.of(
+            new HoleConfig.Stop(7, List.of("first")), new HoleConfig.Stop(9, List.of("second", "third"))));
+        ServerLevel level = helper.getLevel();
+        TheHole hole = new TheHole();
+        BlockPos center = helper.absolutePos(new BlockPos(12, 10, 12));
+        fillArena(level, center, 12);
+        hole.generateHoleAt(level, center);
+
+        tickUntilStopped(helper, hole, 7);
+        helper.assertValueEqual(hole.radius(), 7, "the hole grows to the first stop and no further");
+        int depth = hole.holeDepth;
+        tickFor(level, hole, 100);
+        helper.assertValueEqual(hole.radius(), 7, "the hole waits at the stop");
+        helper.assertValueEqual(hole.holeDepth, depth, "the hole doesn't get deeper while it waits either");
+        assertAir(helper, center.offset(7, 0, 0), "the edge at the stop");
+
+        helper.assertTrue(hole.setFlag("first"), "setting a new flag returns true");
+        helper.assertFalse(hole.setFlag("first"), "setting it again returns false");
+        tickUntilStopped(helper, hole, 9);
+        helper.assertValueEqual(hole.radius(), 9, "with its flag set the hole carries on to the next stop");
+
+        hole.setFlag("second");
+        tickFor(level, hole, 100);
+        helper.assertValueEqual(hole.radius(), 9, "a stop needs all of its flags");
+
+        Tag saved = TheHole.CODEC.encodeStart(NbtOps.INSTANCE, hole).getOrThrow();
+        TheHole loaded = TheHole.CODEC.parse(NbtOps.INSTANCE, saved).getOrThrow();
+        helper.assertValueEqual(List.copyOf(loaded.storyFlags), List.of("first", "second"), "flags after loading");
+        helper.assertValueEqual(loaded.stoppedAtRadius, 9, "stop after loading");
+
+        hole.setFlag("third");
+        tickFor(level, hole, 20);
+        helper.assertTrue(hole.radius() > 9, "with every flag set the hole grows past the last stop");
+        helper.assertValueEqual(hole.stoppedAtRadius, -1, "and is no longer stopped");
+        helper.assertTrue(hole.clearFlag("third"), "clearing a set flag returns true");
+        helper.succeed();
+    }
+
+    /**
+     * Past the fully dug radius the hole keeps growing on schedule but never loads a chunk: a hole far
+     * from anything loaded finishes each expansion with nothing loaded.
+     */
+    private static void digLoadedOnly(GameTestHelper helper) {
+        // A stop that never lifts, so the test has a point to wait for.
+        HoleConfig.override = new HoleConfig.Settings(1, 8, List.of(new HoleConfig.Stop(43, List.of("never"))));
+        ServerLevel level = helper.getLevel();
+        TheHole hole = new TheHole();
+        hole.holeGenerated = true;
+        hole.holeX = 4_000_000;
+        hole.holeY = 64;
+        hole.holeZ = 4_000_000;
+        hole.holeRadiusX = hole.holeRadiusZ = 40;
+        hole.holeDepth = 40;
+        hole.lastSeenDay = Long.MAX_VALUE; // never "a new day" during the test
+        int chunkX = SectionPos.blockToSectionCoord(hole.holeX);
+        int chunkZ = SectionPos.blockToSectionCoord(hole.holeZ);
+        helper.assertTrue(level.getChunkSource().getChunkNow(chunkX, chunkZ) == null, "the far-away chunks start unloaded");
+
+        hole.tickCounter = 1;
+        tickUntilStopped(helper, hole, 43);
+        helper.assertTrue(hole.digLoadedOnly, "past the fully dug radius the hole digs loaded chunks only");
+        // Loading happens over later ticks, so look for the hole's requests to load chunks (its tickets).
+        TicketStorage tickets = level.getDataStorage().computeIfAbsent(TicketStorage.TYPE);
+        for (int cx = chunkX - 3; cx <= chunkX + 3; cx++) {
+            for (int cz = chunkZ - 3; cz <= chunkZ + 3; cz++) {
+                for (Ticket ticket : tickets.getTickets(ChunkPos.pack(cx, cz))) {
+                    helper.assertFalse(ticket.getType() == TheHole.DIG_TICKET.get(), "the hole asked to load chunk " + cx + ", " + cz);
+                }
+            }
+        }
+        helper.succeed();
+    }
+
+    /**
+     * The whole illusion, end to end: a chunk deep inside a huge hole that was never loaded gets dug
+     * out to the hole's full size as soon as it loads, by the hole's normal tick.
+     */
+    private static void chunkLoadCatchUp(GameTestHelper helper) {
+        HoleConfig.Settings settings = new HoleConfig.Settings(INTERVAL, 8, List.of(new HoleConfig.Stop(1000, List.of("never"))));
+        ServerLevel level = helper.getLevel();
+        TheHole hole = new TheHole();
+        hole.holeGenerated = true;
+        hole.holeX = -3_000_000;
+        hole.holeZ = 2_000_000;
+        hole.holeY = 3;
+        hole.holeRadiusX = hole.holeRadiusZ = 1000;
+        hole.holeDepth = 20;
+        hole.digLoadedOnly = true;
+        hole.lastSeenDay = Long.MAX_VALUE;
+        // A chunk 300 blocks from the centre, well inside the hole, that nothing has loaded.
+        int chunkX = SectionPos.blockToSectionCoord(hole.holeX + 300);
+        int chunkZ = SectionPos.blockToSectionCoord(hole.holeZ);
+        helper.assertTrue(level.getChunkSource().getChunkNow(chunkX, chunkZ) == null, "the chunk starts unloaded");
+        level.setChunkForced(chunkX, chunkZ, true);
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        int x = SectionPos.sectionToBlockCoord(chunkX) + 8;
+        int z = SectionPos.sectionToBlockCoord(chunkZ) + 8;
+        helper.succeedWhen(() -> {
+            HoleConfig.override = settings;
+            try {
+                hole.tick(level);
+            } finally {
+                HoleConfig.override = null;
+            }
+            helper.assertTrue(level.getChunkSource().getChunkNow(chunkX, chunkZ) != null, "waiting for the chunk to load");
+            helper.assertFalse(hole.hasCatchUpQueued(), "waiting for the catch-up");
+            for (int y = hole.holeY - hole.holeDepth; y <= hole.holeY + 10; y++) {
+                pos.set(x, y, z);
+                helper.assertTrue(level.getBlockState(pos).isAir(), "dug out at " + pos.toShortString());
+            }
+            pos.set(x, hole.holeY - hole.holeDepth - 1, z);
+            helper.assertFalse(level.getBlockState(pos).isAir(), "solid just below the floor at " + pos.toShortString());
+            // The bulk digging keeps the heightmaps and lighting up to date itself; light catches up over a few ticks.
+            helper.assertValueEqual(level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z), hole.holeY - hole.holeDepth, "surface height after digging");
+            helper.assertValueEqual(level.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z), hole.holeY - hole.holeDepth, "motion-blocking height after digging");
+            pos.set(x, hole.holeY - hole.holeDepth, z);
+            helper.assertValueEqual(level.getBrightness(LightLayer.SKY, pos), 15, "sky light on the floor (waiting for the light engine)");
+            level.setChunkForced(chunkX, chunkZ, false);
+        });
+    }
+
+    /**
+     * The flag and status commands work as a player types them, and earning the example advancement
+     * sets the "example" flag through its reward function. Uses the world's own hole, and puts its
+     * flags back afterwards.
+     */
+    private static void flagCommands(GameTestHelper helper) {
+        HoleConfig.override = new HoleConfig.Settings(INTERVAL, 128, List.of(new HoleConfig.Stop(16, List.of("example", "test_flag"))));
+        ServerLevel level = helper.getLevel();
+        MinecraftServer server = level.getServer();
+        TheHole hole = TheHole.get(server.overworld());
+        Set<String> flagsBefore = Set.copyOf(hole.storyFlags);
+        ServerPlayer player = (ServerPlayer) helper.makeMockServerPlayer(GameType.CREATIVE);
+        List<String> output = new ArrayList<>();
+        CommandSource capture = new CommandSource() {
+            @Override public void sendSystemMessage(Component message) { output.add(message.getString()); }
+            @Override public boolean acceptsSuccess() { return true; }
+            @Override public boolean acceptsFailure() { return true; }
+            @Override public boolean shouldInformAdmins() { return false; }
+        };
+        CommandSourceStack source = player.createCommandSourceStack().withSource(capture).withPermission(PermissionSet.ALL_PERMISSIONS);
+        Function<String, String> run = command -> {
+            output.clear();
+            server.getCommands().performPrefixedCommand(source, command);
+            return String.join(" | ", output);
+        };
+        try {
+            hole.storyFlags.clear();
+            helper.assertValueEqual(run.apply("thehole flag list"), "Story flags set: none", "flag list with none set");
+            helper.assertValueEqual(run.apply("thehole flag set test_flag"), "Set story flag test_flag", "flag set");
+            helper.assertValueEqual(run.apply("thehole flag set test_flag"), "Story flag test_flag is already set", "flag set twice");
+            helper.assertValueEqual(run.apply("thehole flag set Bad"), "Flag names use only a-z, 0-9, _ . and -", "flag set with a bad name");
+            helper.assertTrue(hole.storyFlags.contains("test_flag"), "the command set the world's flag");
+
+            // The example advancement's reward runs thehole:flags/example, which sets "example".
+            run.apply("thehole advancement trigger example");
+            helper.assertTrue(hole.storyFlags.contains("example"), "earning the example advancement sets the example flag");
+            helper.assertValueEqual(run.apply("thehole flag list"), "Story flags set: example, test_flag", "flag list");
+            helper.assertValueEqual(run.apply("thehole flag clear test_flag"), "Cleared story flag test_flag", "flag clear");
+            helper.assertValueEqual(run.apply("thehole flag clear test_flag"), "Story flag test_flag isn't set", "flag clear twice");
+
+            String status = run.apply("thehole status");
+            helper.assertTrue(!status.isEmpty() && !status.contains("Unknown"), "status prints something: " + status);
+            if (hole.holeGenerated && hole.radius() < 16) {
+                helper.assertTrue(status.contains("Next stop: radius 16, until test_flag is set."), "status names the missing flag: " + status);
+            }
+        } finally {
+            hole.storyFlags.clear();
+            hole.storyFlags.addAll(flagsBefore);
+        }
+        helper.succeed();
+    }
+
+    /** A chunk inside a hole past the fully dug radius is dug out to the hole's full size when it's caught up. */
+    private static void catchUpDigs(GameTestHelper helper) {
+        HoleConfig.override = new HoleConfig.Settings(INTERVAL, 8, List.of());
+        ServerLevel level = helper.getLevel();
+        BlockPos center = helper.absolutePos(new BlockPos(12, 10, 12));
+        fillArena(level, center, 12);
+        // A hole that grew to radius 10 while this area wasn't loaded: nothing here has been dug yet.
+        TheHole hole = new TheHole();
+        hole.holeGenerated = true;
+        hole.holeX = center.getX();
+        hole.holeY = center.getY();
+        hole.holeZ = center.getZ();
+        hole.holeRadiusX = hole.holeRadiusZ = 10;
+        hole.holeDepth = 6;
+        hole.digLoadedOnly = true;
+        for (int cx = SectionPos.blockToSectionCoord(center.getX() - 10); cx <= SectionPos.blockToSectionCoord(center.getX() + 10); cx++) {
+            for (int cz = SectionPos.blockToSectionCoord(center.getZ() - 10); cz <= SectionPos.blockToSectionCoord(center.getZ() + 10); cz++) {
+                hole.queueCatchUp(new ChunkPos(cx, cz));
+            }
+        }
+        int ticks = 0;
+        while (hole.hasCatchUpQueued()) {
+            helper.assertTrue(ticks++ < 1000, "the catch-up should finish");
+            hole.catchUpStep(level);
+        }
+        assertAir(helper, center, "the centre");
+        assertAir(helper, center.offset(-10, 0, 0), "the edge");
+        assertAir(helper, center.offset(0, -6, 7), "the floor");
+        assertBlock(helper, center.offset(-11, 0, 0), Blocks.STONE, "just outside the hole");
+        assertBlock(helper, center.offset(0, -7, 0), Blocks.STONE, "just below the floor");
+        helper.succeed();
+    }
+
+    /** Stone from {@code size} blocks below the centre up to it, and air above, {@code size} blocks out each way. */
+    private static void fillArena(ServerLevel level, BlockPos center, int size) {
+        for (BlockPos pos : BlockPos.betweenClosed(center.offset(-size, -size, -size), center.offset(size, 0, size))) {
+            level.setBlock(pos, Blocks.STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+        }
+        for (BlockPos pos : BlockPos.betweenClosed(center.offset(-size, 1, -size), center.offset(size, 12, size))) {
+            level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+        }
+    }
+
+    private static void tickUntilStopped(GameTestHelper helper, TheHole hole, int radius) {
+        int ticks = 0;
+        while (hole.stoppedAtRadius != radius) {
+            helper.assertTrue(ticks++ < 2000, "the hole should stop at radius " + radius + "; it is at " + hole.radius());
+            hole.tick(helper.getLevel());
+        }
+    }
+
+    private static void tickFor(ServerLevel level, TheHole hole, int ticks) {
+        for (int i = 0; i < ticks; i++) {
+            hole.tick(level);
+        }
     }
 
     /** Runs an expansion's scan to the end, as the hole's tick would over the next few ticks. Returns the steps taken. */

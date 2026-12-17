@@ -5,6 +5,8 @@ import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
+import com.opvi.theholekeepsgettingbigger.HoleConfig;
+import com.opvi.theholekeepsgettingbigger.TheHole;
 import com.opvi.theholekeepsgettingbigger.TheHoleKeepsGettingBigger;
 import com.opvi.theholekeepsgettingbigger.content.ModItems;
 import com.opvi.theholekeepsgettingbigger.content.ModRecipes;
@@ -51,6 +53,9 @@ import static net.minecraft.commands.Commands.literal;
  * /thehole structure &lt;template&gt;         place a structure template 25 blocks in front of you
  * /thehole advancement grant &lt;id&gt;       grant one of the mod's advancements
  * /thehole advancement trigger &lt;event&gt;  fire the thehole:hole_event trigger for yourself
+ * /thehole flag set|clear &lt;flag&gt;        set or clear one of this world's story flags
+ * /thehole flag list                    list the story flags that are set
+ * /thehole status                       the hole's size and what it is doing or waiting for
  * </pre>
  */
 public final class TheHoleCommand {
@@ -66,6 +71,13 @@ public final class TheHoleCommand {
     private static final SuggestionProvider<CommandSourceStack> ADVANCEMENTS = (ctx, builder) ->
         SharedSuggestionProvider.suggestResource(ctx.getSource().getServer().getAdvancements().getAllAdvancements().stream()
             .map(AdvancementHolder::id).filter(TheHoleCommand::isOurs), builder);
+
+    /** Flags named in the config's stops that aren't set yet. */
+    private static final SuggestionProvider<CommandSourceStack> STOP_FLAGS = (ctx, builder) ->
+        SharedSuggestionProvider.suggest(HoleConfig.current().stops().stream().flatMap(stop -> stop.flags().stream())
+            .filter(flag -> !hole(ctx).storyFlags.contains(flag)).distinct(), builder);
+    private static final SuggestionProvider<CommandSourceStack> SET_FLAGS = (ctx, builder) ->
+        SharedSuggestionProvider.suggest(hole(ctx).storyFlags, builder);
 
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(literal("thehole")
@@ -89,7 +101,18 @@ public final class TheHoleCommand {
                         .executes(TheHoleCommand::grantAdvancement)))
                 .then(literal("trigger")
                     .then(argument("event", StringArgumentType.word())
-                        .executes(TheHoleCommand::fireTrigger)))));
+                        .executes(TheHoleCommand::fireTrigger))))
+            .then(literal("flag")
+                .then(literal("set")
+                    .then(argument("flag", StringArgumentType.word()).suggests(STOP_FLAGS)
+                        .executes(ctx -> setFlag(ctx, true))))
+                .then(literal("clear")
+                    .then(argument("flag", StringArgumentType.word()).suggests(SET_FLAGS)
+                        .executes(ctx -> setFlag(ctx, false))))
+                .then(literal("list")
+                    .executes(TheHoleCommand::listFlags)))
+            .then(literal("status")
+                .executes(TheHoleCommand::status)));
     }
 
     private static int help(CommandContext<CommandSourceStack> ctx) {
@@ -100,6 +123,9 @@ public final class TheHoleCommand {
             "/thehole structure <template> - place a structure 25 blocks ahead",
             "/thehole advancement grant <id> - grant an advancement",
             "/thehole advancement trigger <event> - fire a hole_event trigger",
+            "/thehole flag set|clear <flag> - set or clear a story flag",
+            "/thehole flag list - list the story flags that are set",
+            "/thehole status - the hole's size and what it's waiting for",
             "Worldgen: /place structure thehole:example_structure, /locate structure thehole:example_structure",
         };
         for (String line : lines) {
@@ -187,6 +213,77 @@ public final class TheHoleCommand {
         ModTriggers.HOLE_EVENT.get().trigger(player, event);
         ctx.getSource().sendSuccess(() -> Component.literal("Fired thehole:hole_event \"" + event + "\""), false);
         return 1;
+    }
+
+    private static int setFlag(CommandContext<CommandSourceStack> ctx, boolean set) {
+        String flag = StringArgumentType.getString(ctx, "flag");
+        if (!HoleConfig.isValidFlag(flag)) {
+            return fail(ctx, "Flag names use only a-z, 0-9, _ . and -");
+        }
+        TheHole hole = hole(ctx);
+        boolean changed = set ? hole.setFlag(flag) : hole.clearFlag(flag);
+        if (!changed) {
+            return fail(ctx, "Story flag " + flag + (set ? " is already set" : " isn't set"));
+        }
+        ctx.getSource().sendSuccess(() -> Component.literal((set ? "Set" : "Cleared") + " story flag " + flag), true);
+        return 1;
+    }
+
+    private static int listFlags(CommandContext<CommandSourceStack> ctx) {
+        TheHole hole = hole(ctx);
+        String flags = hole.storyFlags.isEmpty() ? "none" : String.join(", ", hole.storyFlags);
+        ctx.getSource().sendSuccess(() -> Component.literal("Story flags set: " + flags), false);
+        return hole.storyFlags.size();
+    }
+
+    private static int status(CommandContext<CommandSourceStack> ctx) {
+        TheHole hole = hole(ctx);
+        HoleConfig.Settings settings = HoleConfig.current();
+        List<String> lines = new java.util.ArrayList<>();
+        if (!hole.holeGenerated) {
+            lines.add("The hole hasn't opened yet. It opens at the next dawn, or with /makehole.");
+        } else {
+            lines.add("The hole is at " + hole.center().toShortString() + ", radius " + hole.radius() + ", depth " + hole.holeDepth + ".");
+            String activity;
+            if (hole.scanPhase != TheHole.SCAN_NONE) {
+                activity = "Working out which blocks its last expansion swallowed.";
+            } else if (!hole.blocksToRemove.isEmpty()) {
+                activity = "Digging: " + hole.blocksToRemove.size() + " blocks left from its last expansion.";
+            } else {
+                HoleConfig.Stop stop = hole.blockingStop(settings);
+                if (stop != null && hole.tickCounter >= settings.expandIntervalTicks()) {
+                    activity = "Stopped at radius " + stop.radius() + ", waiting for story flags: " + missing(hole, stop) + ".";
+                } else {
+                    int seconds = Math.max(0, settings.expandIntervalTicks() - hole.tickCounter) / 20;
+                    activity = "Next expansion in about " + seconds + " s.";
+                }
+            }
+            lines.add(activity);
+            HoleConfig.Stop next = hole.nextStop(settings);
+            if (next != null) {
+                lines.add("Next stop: radius " + next.radius() + ", until " + missing(hole, next) + " " + (missingCount(hole, next) == 1 ? "is" : "are") + " set.");
+            }
+            lines.add(hole.radius() > settings.fullyDugRadius()
+                ? "Past the fully dug radius (" + settings.fullyDugRadius() + "): only chunks that are loaded get dug."
+                : "Fully dug out up to radius " + settings.fullyDugRadius() + ".");
+        }
+        for (String line : lines) {
+            ctx.getSource().sendSuccess(() -> Component.literal(line), false);
+        }
+        return hole.radius();
+    }
+
+    private static String missing(TheHole hole, HoleConfig.Stop stop) {
+        return String.join(", ", stop.flags().stream().filter(flag -> !hole.storyFlags.contains(flag)).toList());
+    }
+
+    private static long missingCount(TheHole hole, HoleConfig.Stop stop) {
+        return stop.flags().stream().filter(flag -> !hole.storyFlags.contains(flag)).count();
+    }
+
+    /** The world's hole, which lives in the Overworld. */
+    private static TheHole hole(CommandContext<CommandSourceStack> ctx) {
+        return TheHole.get(ctx.getSource().getServer().overworld());
     }
 
     /** Adds to the player's inventory, dropping whatever doesn't fit. */

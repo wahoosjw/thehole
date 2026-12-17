@@ -1,7 +1,8 @@
 # The Hole Keeps Getting Bigger
 
 A NeoForge mod for Minecraft 26.3. At the first dawn a hole opens near a player
-and it grows wider and deeper every 10 seconds.
+and it grows wider and deeper every 10 seconds, stopping at points in the story
+until the players unlock them.
 
 ## Building and running
 
@@ -28,6 +29,10 @@ You need JDK 25. Gradle picks it up on its own even if your default Java is newe
 | `/thehole structure <template>` | Place a structure template 25 blocks ahead |
 | `/thehole advancement grant <id>` | Grant a mod advancement |
 | `/thehole advancement trigger <event>` | Fire the `thehole:hole_event` advancement trigger |
+| `/thehole status` | The hole's size, what it's doing, and the flags its next stop needs |
+| `/thehole flag set <flag>` | Set a story flag (tab-completes the flags the stops use) |
+| `/thehole flag clear <flag>` | Clear a story flag |
+| `/thehole flag list` | List the story flags that are set |
 
 All `<id>` arguments tab-complete with the mod's own content. The worldgen
 structure also works with vanilla commands: `/place structure thehole:example_structure`
@@ -36,6 +41,43 @@ and `/locate structure thehole:example_structure`.
 Try the examples: `/thehole item thehole:example_item`, hold dirt and run
 `/thehole recipe transform`, `/thehole structure thehole:structure`,
 `/thehole advancement trigger example`.
+
+## The hole: config, stops and story flags
+
+The settings are in `config/thehole-synced.toml` in the game folder (`run/` when
+you use `runClient`), created with the defaults the first time a world loads, and
+shared by every world. To give one world its own settings, copy the file into
+that world's `syncedconfig/` folder. Edits apply while the game is running, and
+servers send them to players as they join.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `expandIntervalTicks` | `200` | Ticks between expansions (20 ticks = 1 second) |
+| `stops` | `["16: example"]` | Sizes where the hole stops until story flags are set |
+| `fullyDugRadius` | `128` | Radius up to which the whole hole is dug out |
+
+**Stops.** Each entry is `"<radius>: <flag>, <flag>, ..."`. The hole grows to that
+radius and waits there, not getting wider or deeper, until every listed flag is set.
+For a permanent maximum size, list a flag that nothing sets. When it stops and
+when it carries on, every player in the Overworld gets a `thehole:hole_event`
+with the event `hole_stopped` or `hole_resumed`, so advancements can react to both.
+
+**Story flags** are saved with the world. Set them with `/thehole flag set <flag>`,
+from Java with `TheHole.get(level).setFlag("name")`, or from data: an advancement
+reward can run a function containing `thehole flag set <flag>`. The default stop
+works this way: earning the example advancement
+(`/thehole advancement trigger example`) runs
+`data/thehole/function/flags/example.mcfunction`, which sets `example`, and the
+hole carries on past radius 16.
+
+**Past `fullyDugRadius`** the hole keeps growing on the same schedule and looks the
+same, but it stops loading chunks to dig them. It digs only the chunks that are
+already loaded, and digs out every other chunk inside it as that chunk loads.
+Chunks only reach players a chunk after they load, so a chunk is normally dug out
+before anyone sees it. This keeps a huge hole from holding thousands of chunks
+in memory; up to `fullyDugRadius` the whole hole stays loaded while it grows (about
+200 chunks at 128, 800 at 256). Raising `fullyDugRadius` on a hole that is already
+past it leaves anything that wasn't loaded at the time undug.
 
 ## Content framework
 
@@ -87,7 +129,8 @@ example to copy and then replace.
 
 ### Tests
 
-`TheHoleGameTests.java` checks that the hole, the structures and all the example
+`TheHoleGameTests.java` checks that the hole (including its stops, story flags
+and digging past the fully dug radius), the structures and all the example
 content load and work. Add a test when you add content, and run
 `./gradlew runGameTestServer`.
 
