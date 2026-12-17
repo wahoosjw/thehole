@@ -4,6 +4,7 @@ import com.mojang.logging.LogUtils;
 import com.opvi.theholekeepsgettingbigger.content.ModCreativeTabs;
 import com.opvi.theholekeepsgettingbigger.content.ModItems;
 import com.opvi.theholekeepsgettingbigger.content.ModRecipes;
+import com.opvi.theholekeepsgettingbigger.content.ModSounds;
 import com.opvi.theholekeepsgettingbigger.content.ModTriggers;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
@@ -20,9 +21,12 @@ public class TheHoleKeepsGettingBigger {
     public TheHoleKeepsGettingBigger(IEventBus modEventBus, ModContainer modContainer) {
         // The hole's settings: config/thehole-synced.toml, or a copy in <world>/syncedconfig/ for one world.
         modContainer.registerConfig(ModConfig.Type.SYNCED, HoleConfig.SPEC);
+        // Each player's own settings (screen shake): config/thehole-client.toml.
+        modContainer.registerConfig(ModConfig.Type.CLIENT, ClientConfig.SPEC);
 
         // Content registries: see the classes in the content package for how to add to each.
         ModItems.ITEMS.register(modEventBus);
+        ModSounds.SOUNDS.register(modEventBus);
         ModCreativeTabs.TABS.register(modEventBus);
         ModRecipes.TYPES.register(modEventBus);
         ModRecipes.SERIALIZERS.register(modEventBus);

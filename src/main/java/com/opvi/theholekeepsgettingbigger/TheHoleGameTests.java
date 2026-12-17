@@ -88,6 +88,8 @@ public class TheHoleGameTests {
         TEST_FUNCTIONS.register("chunk_load_catch_up", () -> TheHoleGameTests::chunkLoadCatchUp);
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> FLAG_COMMANDS =
         TEST_FUNCTIONS.register("flag_commands", () -> withSettings(TheHoleGameTests::flagCommands));
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> RUMBLES =
+        TEST_FUNCTIONS.register("rumbles", () -> withSettings(TheHoleGameTests::rumbles));
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> CATCH_UP_DIGS =
         TEST_FUNCTIONS.register("catch_up_digs", () -> withSettings(TheHoleGameTests::catchUpDigs));
 
@@ -106,6 +108,7 @@ public class TheHoleGameTests {
         // Waits for a chunk to generate, which the test server doesn't slow down for: allow plenty of ticks.
         event.registerTest(id("chunk_load_catch_up"), new FunctionGameTestInstance(CHUNK_LOAD_CATCH_UP.key(), testData(environment, 6000)));
         event.registerTest(id("flag_commands"), new FunctionGameTestInstance(FLAG_COMMANDS.key(), testData(environment)));
+        event.registerTest(id("rumbles"), new FunctionGameTestInstance(RUMBLES.key(), testData(environment)));
         event.registerTest(id("catch_up_digs"), new FunctionGameTestInstance(CATCH_UP_DIGS.key(), testData(environment)));
     }
 
@@ -562,6 +565,43 @@ public class TheHoleGameTests {
             hole.storyFlags.clear();
             hole.storyFlags.addAll(flagsBefore);
         }
+        helper.succeed();
+    }
+
+    /**
+     * The rumbles' strength curves have the shape the sounds were made for, players feel them by how
+     * close they are to the rim, and both play through to the end with a player at the rim: when the
+     * hole opens, and when it carries on after a stop.
+     */
+    private static void rumbles(GameTestHelper helper) {
+        HoleEffects.Kind open = HoleEffects.Kind.OPEN;
+        HoleEffects.Kind resume = HoleEffects.Kind.RESUME;
+        for (HoleEffects.Kind kind : HoleEffects.Kind.values()) {
+            for (float t = 0; t <= kind.durationTicks(); t += 0.5f) {
+                float value = kind.envelope(t);
+                helper.assertTrue(value >= 0 && value <= 1, kind + " envelope out of range at tick " + t + ": " + value);
+            }
+            helper.assertTrue(kind.envelope(kind.durationTicks()) < 0.1f, kind + " has died away by its end");
+        }
+        helper.assertTrue(open.envelope(1) > 0.9f, "the opening hits at once");
+        helper.assertTrue(resume.envelope(10) < 0.1f && resume.envelope(36) > 0.99f, "the resume builds to its lurch at 1.8 s");
+        helper.assertValueEqual(open.strengthAt(0), 1f, "full strength at the rim");
+        helper.assertValueEqual(open.strengthAt(500), 0f, "the opening isn't felt far away");
+        helper.assertValueEqual(resume.strengthAt(5000), 0.3f, "the resume is felt faintly everywhere");
+
+        HoleConfig.override = new HoleConfig.Settings(1, 128, List.of(new HoleConfig.Stop(6, List.of("go"))));
+        ServerLevel level = helper.getLevel();
+        BlockPos center = helper.absolutePos(new BlockPos(12, 10, 12));
+        fillArena(level, center, 10);
+        ServerPlayer player = (ServerPlayer) helper.makeMockServerPlayer(GameType.SURVIVAL);
+        player.setPos(center.getX() + 7.5, center.getY() + 1, center.getZ() + 0.5);
+        TheHole hole = new TheHole();
+        hole.generateHoleAt(level, center);
+        tickFor(level, hole, open.durationTicks() + 5);
+        tickUntilStopped(helper, hole, 6);
+        hole.setFlag("go");
+        tickFor(level, hole, resume.durationTicks() + 5);
+        helper.assertTrue(hole.radius() > 6, "the hole carried on");
         helper.succeed();
     }
 

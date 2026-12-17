@@ -162,6 +162,9 @@ public class TheHole extends SavedData {
     /** Which section of the first chunk in {@link #catchUp} to check next, counted from the hole's floor. */
     private int catchUpSection = 0;
     private final int[] sweepTops = new int[256];
+    /** The rumble playing now, if any, and how many ticks into it. See {@link HoleEffects}. */
+    private HoleEffects.@Nullable Kind effect;
+    private int effectTick;
     private int floorRowDx = Integer.MIN_VALUE;
     private int floorRowHalfWidth;
 
@@ -196,6 +199,9 @@ public class TheHole extends SavedData {
         collectNewlyLoadedChunks(settings);
         if (!holeGenerated) return;
 
+        if (effect != null && !HoleEffects.step(level, this, effect, effectTick++)) {
+            effect = null;
+        }
         if (!catchUp.isEmpty()) {
             catchUpStep(level);
         }
@@ -224,6 +230,7 @@ public class TheHole extends SavedData {
                         stoppedAtRadius = -1;
                         LOGGER.info("The hole's story flags are set: it is growing again");
                         fireEvent(level, EVENT_RESUMED);
+                        startEffect(level, HoleEffects.Kind.RESUME);
                     }
                     expandHole(level);
                     tickCounter = 0;
@@ -307,6 +314,13 @@ public class TheHole extends SavedData {
         return null;
     }
 
+    /** Plays one of the hole's rumbles (sound, camera shake and particles) for the players near it. */
+    public void startEffect(ServerLevel level, HoleEffects.Kind kind) {
+        effect = kind;
+        effectTick = 0;
+        HoleEffects.start(level, this, kind);
+    }
+
     private void fireEvent(ServerLevel level, String event) {
         for (ServerPlayer player : level.players()) {
             ModTriggers.HOLE_EVENT.get().trigger(player, event);
@@ -369,6 +383,7 @@ public class TheHole extends SavedData {
         tickCounter = 0;
         setDirty();
         runLevelHandler(level, center);
+        startEffect(level, HoleEffects.Kind.OPEN);
     }
 
     /**

@@ -6,6 +6,7 @@ import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
 import com.opvi.theholekeepsgettingbigger.HoleConfig;
+import com.opvi.theholekeepsgettingbigger.HoleEffects;
 import com.opvi.theholekeepsgettingbigger.TheHole;
 import com.opvi.theholekeepsgettingbigger.TheHoleKeepsGettingBigger;
 import com.opvi.theholekeepsgettingbigger.content.ModItems;
@@ -56,6 +57,7 @@ import static net.minecraft.commands.Commands.literal;
  * /thehole flag set|clear &lt;flag&gt;        set or clear one of this world's story flags
  * /thehole flag list                    list the story flags that are set
  * /thehole status                       the hole's size and what it is doing or waiting for
+ * /thehole effect open|resume           play one of the hole's rumbles
  * </pre>
  */
 public final class TheHoleCommand {
@@ -112,7 +114,10 @@ public final class TheHoleCommand {
                 .then(literal("list")
                     .executes(TheHoleCommand::listFlags)))
             .then(literal("status")
-                .executes(TheHoleCommand::status)));
+                .executes(TheHoleCommand::status))
+            .then(literal("effect")
+                .then(literal("open").executes(ctx -> playEffect(ctx, HoleEffects.Kind.OPEN)))
+                .then(literal("resume").executes(ctx -> playEffect(ctx, HoleEffects.Kind.RESUME)))));
     }
 
     private static int help(CommandContext<CommandSourceStack> ctx) {
@@ -126,6 +131,7 @@ public final class TheHoleCommand {
             "/thehole flag set|clear <flag> - set or clear a story flag",
             "/thehole flag list - list the story flags that are set",
             "/thehole status - the hole's size and what it's waiting for",
+            "/thehole effect open|resume - play one of the hole's rumbles",
             "Worldgen: /place structure thehole:example_structure, /locate structure thehole:example_structure",
         };
         for (String line : lines) {
@@ -271,6 +277,16 @@ public final class TheHoleCommand {
             ctx.getSource().sendSuccess(() -> Component.literal(line), false);
         }
         return hole.radius();
+    }
+
+    private static int playEffect(CommandContext<CommandSourceStack> ctx, HoleEffects.Kind kind) {
+        TheHole hole = hole(ctx);
+        if (!hole.holeGenerated) {
+            return fail(ctx, "The hole hasn't opened yet: open it with /makehole first");
+        }
+        hole.startEffect(ctx.getSource().getServer().overworld(), kind);
+        ctx.getSource().sendSuccess(() -> Component.literal("Playing the hole's " + kind.name().toLowerCase(java.util.Locale.ROOT) + " rumble"), false);
+        return 1;
     }
 
     private static String missing(TheHole hole, HoleConfig.Stop stop) {

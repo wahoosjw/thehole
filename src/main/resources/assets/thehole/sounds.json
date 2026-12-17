@@ -1,0 +1,16 @@
+{
+  "hole.open": {
+    "subtitle": "subtitles.thehole.hole.open",
+    "sounds": [
+      "thehole:hole/open_1",
+      "thehole:hole/open_2"
+    ]
+  },
+  "hole.resume": {
+    "subtitle": "subtitles.thehole.hole.resume",
+    "sounds": [
+      "thehole:hole/resume_1",
+      "thehole:hole/resume_2"
+    ]
+  }
+}

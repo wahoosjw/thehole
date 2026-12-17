@@ -4,5 +4,12 @@
   "advancements.thehole.root.title": "The Hole",
   "advancements.thehole.root.description": "It keeps getting bigger",
   "advancements.thehole.example_advancement.title": "Example Advancement",
-  "advancements.thehole.example_advancement.description": "Granted by /thehole advancement trigger example"
+  "advancements.thehole.example_advancement.description": "Granted by /thehole advancement trigger example",
+  "subtitles.thehole.hole.open": "The ground gives way",
+  "subtitles.thehole.hole.resume": "Something deep shifts",
+  "thehole.configuration.screenShake": "Screen shake",
+  "thehole.configuration.screenShake.tooltip": "How strongly the camera shakes when the hole rumbles. 0 turns it off.",
+  "thehole.configuration.expandIntervalTicks": "Ticks between expansions",
+  "thehole.configuration.fullyDugRadius": "Fully dug radius",
+  "thehole.configuration.stops": "Stops"
 }

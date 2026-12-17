@@ -33,6 +33,7 @@ You need JDK 25. Gradle picks it up on its own even if your default Java is newe
 | `/thehole flag set <flag>` | Set a story flag (tab-completes the flags the stops use) |
 | `/thehole flag clear <flag>` | Clear a story flag |
 | `/thehole flag list` | List the story flags that are set |
+| `/thehole effect open` / `resume` | Play one of the hole's rumbles (the hole must be open) |
 
 All `<id>` arguments tab-complete with the mod's own content. The worldgen
 structure also works with vanilla commands: `/place structure thehole:example_structure`
@@ -78,6 +79,33 @@ before anyone sees it. This keeps a huge hole from holding thousands of chunks
 in memory; up to `fullyDugRadius` the whole hole stays loaded while it grows (about
 200 chunks at 128, 800 at 256). Raising `fullyDugRadius` on a hole that is already
 past it leaves anything that wasn't loaded at the time undug.
+
+## Rumbles: sounds, camera shake and particles
+
+The hole rumbles when it opens and when it carries on after a stop
+(`HoleEffects.java`). Each rumble is a sound, a camera shake and dust and
+crumbling rock along the rim, all following one strength curve, so the shake and
+the dust hit as the sound does. Players feel it more the closer they are to the
+rim. The opening is felt within about 100 blocks of the rim; carrying on after a
+stop is felt faintly everywhere in the Overworld, since it's a story beat. Try
+them with `/thehole effect open` and `/thehole effect resume`.
+
+- **Sounds** are the `thehole:hole.open` and `thehole:hole.resume` sound events
+  (`content/ModSounds.java`), listed in `assets/thehole/sounds.json`, with two
+  variants each in `assets/thehole/sounds/hole/`. The current ones are original
+  placeholders made by `tools/sounds/make_rumbles.py` (Python with numpy, plus
+  ffmpeg); tweak and rerun it, or replace the `.ogg` files with your own. Use mono
+  `.ogg` files so they come from the hole's direction. If you change a sound's
+  length, change its curve in `HoleEffects.Kind` to match: the resume's lurch is
+  timed to land 1.8 s in.
+- **Camera shake** is client-side (`client/ClientShake.java`). Each player can
+  turn it down or off with `screenShake` in `config/thehole-client.toml`, or from
+  the Config button in the mod list.
+- **Particles** are vanilla ones (block crumbs, falling dust, dust plumes, smoke),
+  so they need no assets. A custom particle would need a texture and a client-side
+  provider.
+- To add a rumble, add a `Kind` with its sound and curve and call
+  `TheHole.startEffect(level, kind)` where it should happen.
 
 ## Content framework
 
