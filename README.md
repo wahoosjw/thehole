@@ -23,7 +23,8 @@ You need JDK 25. Gradle picks it up on its own even if your default Java is newe
 | `/leveluphole` | Run the next level-up effect |
 | `/placeholetemplate` | Place the hole's structure template 25 blocks ahead |
 | `/thehole` | List the content commands below |
-| `/thehole item <id>` | Give yourself one of the mod's items |
+| `/thehole item <id>` | Give yourself one of the mod's items (blocks too) |
+| `/thehole block <id>` | Place one of the mod's blocks 2 blocks in front of you |
 | `/thehole recipe unlock <id>` | Unlock a mod recipe in your recipe book |
 | `/thehole recipe transform` | Run the held item through a `thehole:transform` recipe |
 | `/thehole structure <template>` | Place a structure template 25 blocks ahead |
@@ -40,9 +41,10 @@ All `<id>` arguments tab-complete with the mod's own content. The worldgen
 structure also works with vanilla commands: `/place structure thehole:example_structure`
 and `/locate structure thehole:example_structure`.
 
-Try the examples: `/thehole item thehole:example_item`, hold dirt and run
-`/thehole recipe transform`, `/thehole structure thehole:structure`,
-`/thehole advancement trigger example`.
+Try the examples: `/thehole item thehole:example_item`, `/thehole block thehole:example_ore`,
+hold dirt and run `/thehole recipe transform`, `/thehole structure thehole:structure`,
+`/thehole advancement trigger example`, and `/place feature thehole:example_ore` for
+a vein of the ore where you stand.
 
 ## The hole: stages and story flags
 
@@ -177,7 +179,25 @@ example to copy and then replace.
    `textures/item/<name>.png` (16x16).
 3. Add `item.thehole.<name>` to `assets/thehole/lang/en_us.json`.
 
-### Recipes
+### Blocks
+
+A block needs more files than an item. The example, `example_ore`, has one of each:
+
+| File | What it's for |
+|---|---|
+| `content/ModBlocks.java` | Registers the block (copy the `EXAMPLE_ORE` lines), and its item next to it so it can be held and placed. The item shows up in the creative tab with the other items |
+| `assets/thehole/blockstates/<name>.json` | Which model the block uses |
+| `assets/thehole/models/block/<name>.json` | The block's shape and textures. `minecraft:block/cube_all` uses one texture on every side |
+| `assets/thehole/items/<name>.json` | The held item's model: usually just the block model |
+| `assets/thehole/textures/block/<name>.png` | The texture, 16x16 |
+| `assets/thehole/lang/en_us.json` | Its name, as `block.thehole.<name>` |
+| `data/thehole/loot_table/blocks/<name>.json` | What it drops when broken. Without one it drops nothing |
+| `data/minecraft/tags/block/mineable/pickaxe.json` | Makes a pickaxe mine it quickly (there are `axe`, `shovel` and `hoe` tags too) |
+| `data/minecraft/tags/block/needs_stone_tool.json` | Needs a stone pickaxe or better to drop anything (`needs_iron_tool`, `needs_diamond_tool` for higher tiers). Goes with `requiresCorrectToolForDrops()` in the Java |
+
+The example drops itself. To make it drop an item instead, like iron ore drops
+raw iron, change the `name` in its loot table.
+
 
 - **Normal crafting, smelting, etc.:** add a JSON file to `data/thehole/recipe/`.
   See `example_item.json` (shaped crafting). No Java needed.
@@ -209,11 +229,30 @@ example to copy and then replace.
   (spacing and rarity), plus a biome tag under `tags/worldgen/biome/has_structure/`.
   The example spawns the cabin template about every 32 chunks in Overworld biomes.
 
+### Ores and other world features
+
+Ores, boulders, plants and other small things scattered through the world are
+**features**. The example ore needs three files:
+
+- `worldgen/feature/example_ore.json`: what to place. Here, veins of up to 9 ore
+  blocks, replacing stone and deepslate.
+- `worldgen/placed_feature/example_ore.json`: where and how often. Here, 8 tries
+  per chunk, anywhere from the bottom of the world up to Y 64.
+- `neoforge/biome_modifier/add_example_ore.json`: which biomes get it. Here, every
+  Overworld biome (`#minecraft:is_overworld`), in the `underground_ores` step.
+
+Worldgen only affects chunks generated after the change, so look in new terrain.
+`/place feature thehole:example_ore` places one vein where you stand. In 26.3
+features live in `worldgen/feature/`: older guides call the folder
+`configured_feature`, which no longer works. Vanilla's own features are good
+examples to copy: they're in the game's jar under `data/minecraft/worldgen/`.
+
+
 ### Tests
 
 `TheHoleGameTests.java` checks that the hole (including its stages, story flags
-and digging past the fully dug radius), the structures and all the example
-content load and work. It also checks that every stage file loads and every
+and digging past the fully dug radius), the structures, the example block and
+its ore generation, and all the other example content load and work. It also checks that every stage file loads and every
 function a stage names exists, so a typo there fails the tests. Add a test when
 you add content, and run `./gradlew runGameTestServer`.
 

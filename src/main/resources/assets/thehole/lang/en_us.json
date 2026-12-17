@@ -1,6 +1,7 @@
 {
   "itemGroup.thehole": "The Hole",
   "item.thehole.example_item": "Example Item",
+  "block.thehole.example_ore": "Example Ore",
   "advancements.thehole.root.title": "The Hole",
   "advancements.thehole.root.description": "It keeps getting bigger",
   "advancements.thehole.example_advancement.title": "Example Advancement",

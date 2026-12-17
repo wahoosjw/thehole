@@ -2,6 +2,7 @@ package com.opvi.theholekeepsgettingbigger;
 
 import com.google.gson.JsonParser;
 import com.mojang.serialization.JsonOps;
+import com.opvi.theholekeepsgettingbigger.content.ModBlocks;
 import com.opvi.theholekeepsgettingbigger.content.ModItems;
 import com.opvi.theholekeepsgettingbigger.content.ModRecipes;
 import com.opvi.theholekeepsgettingbigger.content.ModStructures;
@@ -30,6 +31,9 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.PermissionSet;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.crafting.RecipeHolder;
@@ -45,6 +49,12 @@ import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.Rotation;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.levelgen.GenerationStep;
+import net.minecraft.world.level.levelgen.feature.Feature;
+import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
@@ -80,6 +90,8 @@ public class TheHoleGameTests {
         TEST_FUNCTIONS.register("content_loads", () -> TheHoleGameTests::contentLoads);
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> HOLE_EVENT_TRIGGER =
         TEST_FUNCTIONS.register("hole_event_trigger", () -> TheHoleGameTests::holeEventTrigger);
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> BLOCK_AND_ORE =
+        TEST_FUNCTIONS.register("block_and_ore", () -> TheHoleGameTests::blockAndOre);
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> STAGE_PARSING =
         TEST_FUNCTIONS.register("stage_parsing", () -> withSettings(TheHoleGameTests::stageParsing));
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> SHIPPED_STAGES_VALID =
@@ -108,6 +120,7 @@ public class TheHoleGameTests {
         event.registerTest(id("hole_tick_cycle"), new FunctionGameTestInstance(HOLE_TICK_CYCLE.key(), testData(environment)));
         event.registerTest(id("content_loads"), new FunctionGameTestInstance(CONTENT_LOADS.key(), testData(environment)));
         event.registerTest(id("hole_event_trigger"), new FunctionGameTestInstance(HOLE_EVENT_TRIGGER.key(), testData(environment)));
+        event.registerTest(id("block_and_ore"), new FunctionGameTestInstance(BLOCK_AND_ORE.key(), testData(environment)));
         event.registerTest(id("stage_parsing"), new FunctionGameTestInstance(STAGE_PARSING.key(), testData(environment)));
         event.registerTest(id("shipped_stages_valid"), new FunctionGameTestInstance(SHIPPED_STAGES_VALID.key(), testData(environment)));
         event.registerTest(id("stage_actions"), new FunctionGameTestInstance(STAGE_ACTIONS.key(), testData(environment)));
@@ -381,6 +394,67 @@ public class TheHoleGameTests {
         helper.assertFalse(player.getAdvancements().getOrStartProgress(advancement).isDone(), "a different event must not grant it");
         ModTriggers.HOLE_EVENT.get().trigger(player, "example");
         helper.assertTrue(player.getAdvancements().getOrStartProgress(advancement).isDone(), "the example event grants it");
+        helper.succeed();
+    }
+
+    /**
+     * The example block is registered with its item, can be placed with /thehole block, needs a stone
+     * pickaxe or better, drops itself, and its ore generates: the feature places ore in stone, and the
+     * biome modifier adds it to Overworld biomes.
+     */
+    private static void blockAndOre(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        BlockState ore = ModBlocks.EXAMPLE_ORE.get().defaultBlockState();
+        helper.assertTrue(ModBlocks.EXAMPLE_ORE_ITEM.get() instanceof BlockItem item && item.getBlock() == ModBlocks.EXAMPLE_ORE.get(),
+            "the ore has an item that places it");
+        helper.assertTrue(ModItems.ITEMS.getEntries().contains(ModBlocks.EXAMPLE_ORE_ITEM), "the ore's item is in the creative tab");
+
+        helper.assertTrue(ore.is(BlockTags.MINEABLE_WITH_PICKAXE), "mined quickly with a pickaxe");
+        helper.assertTrue(new ItemStack(Items.STONE_PICKAXE).isCorrectToolForDrops(ore), "a stone pickaxe can mine it");
+        helper.assertFalse(new ItemStack(Items.WOODEN_PICKAXE).isCorrectToolForDrops(ore), "a wooden pickaxe can't");
+        BlockPos pos = helper.absolutePos(new BlockPos(1, 2, 1));
+        List<ItemStack> drops = Block.getDrops(ore, level, pos, null, null, new ItemStack(Items.STONE_PICKAXE));
+        helper.assertTrue(drops.size() == 1 && drops.get(0).is(ModBlocks.EXAMPLE_ORE_ITEM.get()), "it drops itself: " + drops);
+
+        // Worldgen: the feature, its placement, and the biome modifier that adds it to the Overworld.
+        Holder<Feature> feature = level.registryAccess().lookupOrThrow(Registries.FEATURE).getOrThrow(
+            ResourceKey.create(Registries.FEATURE, id("example_ore")));
+        Holder<PlacedFeature> placed = level.registryAccess().lookupOrThrow(Registries.PLACED_FEATURE).getOrThrow(
+            ResourceKey.create(Registries.PLACED_FEATURE, id("example_ore")));
+        Biome plains = level.registryAccess().lookupOrThrow(Registries.BIOME).getOrThrow(Biomes.PLAINS).value();
+        List<net.minecraft.core.HolderSet<PlacedFeature>> steps = plains.getGenerationSettings().features();
+        helper.assertTrue(steps.get(GenerationStep.Decoration.UNDERGROUND_ORES.ordinal()).contains(placed),
+            "the biome modifier adds the ore to Overworld biomes");
+
+        BlockPos center = helper.absolutePos(new BlockPos(12, 10, 12));
+        fillArena(level, center, 8);
+        BlockPos origin = center.below(4);
+        RandomSource random = RandomSource.create(42);
+        int count = 0;
+        for (int attempt = 0; attempt < 5 && count == 0; attempt++) {
+            feature.value().place(level, level.getChunkSource().getGenerator(), random, origin);
+            for (BlockPos check : BlockPos.betweenClosed(origin.offset(-6, -6, -6), origin.offset(6, 6, 6))) {
+                if (level.getBlockState(check).is(ModBlocks.EXAMPLE_ORE.get())) count++;
+            }
+        }
+        helper.assertTrue(count > 0, "the ore feature places ore in stone");
+
+        // Placing it by command, as a player would.
+        ServerPlayer player = (ServerPlayer) helper.makeMockServerPlayer(GameType.CREATIVE);
+        player.setPos(center.getX() + 0.5, center.getY() + 1, center.getZ() + 0.5);
+        level.getServer().getCommands().performPrefixedCommand(
+            player.createCommandSourceStack().withPermission(PermissionSet.ALL_PERMISSIONS).withSuppressedOutput(), "thehole block thehole:example_ore");
+        BlockPos ahead = player.blockPosition().relative(player.getDirection(), 2);
+        helper.assertTrue(level.getBlockState(ahead).is(ModBlocks.EXAMPLE_ORE.get()), "/thehole block places it 2 blocks ahead");
+        // And the vanilla command the README suggests for trying the ore.
+        CommandSourceStack atOrigin = level.getServer().createCommandSourceStack().withLevel(level)
+            .withPosition(net.minecraft.world.phys.Vec3.atCenterOf(origin)).withSuppressedOutput();
+        try {
+            helper.assertTrue(level.getServer().getCommands().getDispatcher().execute("place feature thehole:example_ore", atOrigin) > 0,
+                "/place feature thehole:example_ore works");
+        } catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) {
+            helper.fail("/place feature thehole:example_ore failed: " + e.getMessage());
+        }
         helper.succeed();
     }
 

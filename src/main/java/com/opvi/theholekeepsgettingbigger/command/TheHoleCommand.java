@@ -11,6 +11,7 @@ import com.opvi.theholekeepsgettingbigger.HoleStage;
 import com.opvi.theholekeepsgettingbigger.HoleStages;
 import com.opvi.theholekeepsgettingbigger.TheHole;
 import com.opvi.theholekeepsgettingbigger.TheHoleKeepsGettingBigger;
+import com.opvi.theholekeepsgettingbigger.content.ModBlocks;
 import com.opvi.theholekeepsgettingbigger.content.ModItems;
 import com.opvi.theholekeepsgettingbigger.content.ModRecipes;
 import com.opvi.theholekeepsgettingbigger.content.ModStructures;
@@ -38,6 +39,8 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.Recipe;
 import net.minecraft.world.item.crafting.RecipeHolder;
 import net.minecraft.world.item.crafting.SingleRecipeInput;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.registries.DeferredHolder;
 
@@ -54,6 +57,7 @@ import static net.minecraft.commands.Commands.literal;
  * <pre>
  * /thehole                              list these commands
  * /thehole item &lt;item&gt;                  give yourself one of the mod's items
+ * /thehole block &lt;block&gt;                place one of the mod's blocks 2 blocks in front of you
  * /thehole recipe unlock &lt;recipe&gt;       unlock a recipe in your recipe book
  * /thehole recipe transform             apply a thehole:transform recipe to the item in your hand
  * /thehole structure &lt;template&gt;         place a structure template 25 blocks in front of you
@@ -71,6 +75,8 @@ public final class TheHoleCommand {
 
     private static final SuggestionProvider<CommandSourceStack> ITEMS = (ctx, builder) ->
         SharedSuggestionProvider.suggestResource(ModItems.ITEMS.getEntries().stream().map(DeferredHolder::getId), builder);
+    private static final SuggestionProvider<CommandSourceStack> BLOCKS = (ctx, builder) ->
+        SharedSuggestionProvider.suggestResource(ModBlocks.BLOCKS.getEntries().stream().map(DeferredHolder::getId), builder);
     private static final SuggestionProvider<CommandSourceStack> RECIPES = (ctx, builder) ->
         SharedSuggestionProvider.suggestResource(ctx.getSource().getServer().getRecipeManager().getRecipes().stream()
             .map(recipe -> recipe.id().identifier()).filter(TheHoleCommand::isOurs), builder);
@@ -94,6 +100,9 @@ public final class TheHoleCommand {
             .then(literal("item")
                 .then(argument("item", IdentifierArgument.id()).suggests(ITEMS)
                     .executes(TheHoleCommand::giveItem)))
+            .then(literal("block")
+                .then(argument("block", IdentifierArgument.id()).suggests(BLOCKS)
+                    .executes(TheHoleCommand::placeBlock)))
             .then(literal("recipe")
                 .then(literal("unlock")
                     .then(argument("recipe", IdentifierArgument.id()).suggests(RECIPES)
@@ -132,6 +141,7 @@ public final class TheHoleCommand {
     private static int help(CommandContext<CommandSourceStack> ctx) {
         String[] lines = {
             "/thehole item <item> - give yourself one of the mod's items",
+            "/thehole block <block> - place a block 2 blocks in front of you",
             "/thehole recipe unlock <recipe> - unlock a recipe",
             "/thehole recipe transform - transform the item in your hand",
             "/thehole structure <template> - place a structure 25 blocks ahead",
@@ -148,6 +158,22 @@ public final class TheHoleCommand {
             ctx.getSource().sendSuccess(() -> Component.literal(line), false);
         }
         return lines.length;
+    }
+
+    private static int placeBlock(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        ServerPlayer player = ctx.getSource().getPlayerOrException();
+        Identifier id = IdentifierArgument.getId(ctx, "block");
+        Optional<Block> block = BuiltInRegistries.BLOCK.getOptional(id).filter(found -> isOurs(id));
+        if (block.isEmpty()) {
+            return fail(ctx, "No block called " + id + " in this mod");
+        }
+        BlockPos pos = player.blockPosition().relative(player.getDirection(), 2);
+        BlockState state = block.get().defaultBlockState();
+        if (!player.level().setBlockAndUpdate(pos, state)) {
+            return fail(ctx, "Couldn't place " + id + " at " + pos.toShortString());
+        }
+        ctx.getSource().sendSuccess(() -> Component.literal("Placed " + id + " at " + pos.toShortString()), false);
+        return 1;
     }
 
     private static int giveItem(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {

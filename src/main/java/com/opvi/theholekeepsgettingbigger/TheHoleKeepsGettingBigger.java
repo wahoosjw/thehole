@@ -1,6 +1,7 @@
 package com.opvi.theholekeepsgettingbigger;
 
 import com.mojang.logging.LogUtils;
+import com.opvi.theholekeepsgettingbigger.content.ModBlocks;
 import com.opvi.theholekeepsgettingbigger.content.ModCreativeTabs;
 import com.opvi.theholekeepsgettingbigger.content.ModItems;
 import com.opvi.theholekeepsgettingbigger.content.ModRecipes;
@@ -25,6 +26,8 @@ public class TheHoleKeepsGettingBigger {
         modContainer.registerConfig(ModConfig.Type.CLIENT, ClientConfig.SPEC);
 
         // Content registries: see the classes in the content package for how to add to each.
+        // Blocks first: loading ModBlocks also adds each block's item to ModItems.
+        ModBlocks.BLOCKS.register(modEventBus);
         ModItems.ITEMS.register(modEventBus);
         ModSounds.SOUNDS.register(modEventBus);
         ModCreativeTabs.TABS.register(modEventBus);
