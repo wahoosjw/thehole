@@ -55,26 +55,6 @@ public class TheHoleEvents {
         );
 
         dispatcher.register(
-            literal("leveluphole")
-                .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
-                .executes(ctx -> {
-                    // The Hole lives in the Overworld, wherever the command is run from.
-                    ServerLevel level = ctx.getSource().getServer().overworld();
-                    TheHole hole = TheHole.get(level);
-                    if (!hole.holeGenerated) {
-                        ctx.getSource().sendFailure(Component.literal("The Hole hasn't opened yet."));
-                        return 0;
-                    }
-                    if (!hole.levelUpHole(level)) {
-                        ctx.getSource().sendFailure(Component.literal("No handler exists for level " + (hole.holeLevel + 1) + ". The Hole did not level up."));
-                        return 0;
-                    }
-                    ctx.getSource().sendSuccess(() -> Component.literal("The Hole leveled up to " + hole.holeLevel + "!"), false);
-                    return 1;
-                })
-        );
-
-        dispatcher.register(
             literal("placeholetemplate")
                 .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
                 .executes(ctx -> {

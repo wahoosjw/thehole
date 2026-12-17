@@ -20,7 +20,6 @@ You need JDK 25. Gradle picks it up on its own even if your default Java is newe
 | Command | What it does |
 |---|---|
 | `/makehole` | Open the hole at your position (Overworld only) |
-| `/leveluphole` | Run the next level-up effect |
 | `/placeholetemplate` | Place the hole's structure template 25 blocks ahead |
 | `/thehole` | List the content commands below |
 | `/thehole item <id>` | Give yourself one of the mod's items (blocks too) |

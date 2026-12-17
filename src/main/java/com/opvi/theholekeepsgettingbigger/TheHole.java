@@ -35,14 +35,12 @@ import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.function.BiConsumer;
 
 /**
  * The state of The Hole, saved with the overworld in {@code data/thehole/hole.dat}.
@@ -117,7 +115,6 @@ public class TheHole extends SavedData {
     public int holeX = 0;
     public int holeY = 0;
     public int holeZ = 0;
-    public int holeLevel = 0;
     public int holeDepth = 0;
     public int holeRadiusX = 0;
     public int holeRadiusZ = 0;
@@ -179,26 +176,6 @@ public class TheHole extends SavedData {
     private int effectTick;
     private int floorRowDx = Integer.MIN_VALUE;
     private int floorRowHalfWidth;
-
-    // Hole growth handlers by level
-    private static final Map<Integer, BiConsumer<ServerLevel, BlockPos>> LEVEL_HANDLERS = new HashMap<>();
-    static {
-        LEVEL_HANDLERS.put(1, (level, pos) -> {
-            // Example: deeper pit
-            for (int y = 0; y < 3; y++) {
-                level.setBlock(pos.below(y), Blocks.AIR.defaultBlockState(), SET_BLOCK_FLAGS);
-            }
-        });
-
-        LEVEL_HANDLERS.put(2, (level, pos) -> {
-            // Example: place obsidian floor
-            for (int x = -2; x <= 2; x++) {
-                for (int z = -2; z <= 2; z++) {
-                    level.setBlock(pos.offset(x, -5, z), Blocks.OBSIDIAN.defaultBlockState(), SET_BLOCK_FLAGS);
-                }
-            }
-        });
-    }
 
     public static TheHole get(ServerLevel level) {
         return level.getDataStorage().computeIfAbsent(TYPE);
@@ -275,19 +252,6 @@ public class TheHole extends SavedData {
             LOGGER.info("A new day has dawned. The Hole opens...");
             generateHole(level, origin.getX(), origin.getZ());
         }
-    }
-
-    public boolean levelUpHole(ServerLevel level) {
-        BiConsumer<ServerLevel, BlockPos> handler = LEVEL_HANDLERS.get(this.holeLevel + 1);
-        if (handler == null) {
-            LOGGER.info("Hole level {} does not exist.", this.holeLevel + 1);
-            return false;
-        }
-        this.holeLevel++;
-        handler.accept(level, center());
-        setDirty();
-        LOGGER.info("Hole leveled up to {}", this.holeLevel);
-        return true;
     }
 
     public BlockPos center() {
@@ -451,7 +415,6 @@ public class TheHole extends SavedData {
         catchUp.clear();
         tickCounter = 0;
         setDirty();
-        runLevelHandler(level, center);
         startEffect(level, HoleEffects.Kind.OPEN);
     }
 
@@ -1013,13 +976,6 @@ public class TheHole extends SavedData {
         return half;
     }
 
-    public void runLevelHandler(ServerLevel level, BlockPos center) {
-        BiConsumer<ServerLevel, BlockPos> handler = LEVEL_HANDLERS.get(holeLevel);
-        if (handler != null) {
-            handler.accept(level, center);
-        }
-    }
-
     // ---- Saving ----
 
     private static TheHole fromTag(CompoundTag tag) {
@@ -1028,7 +984,6 @@ public class TheHole extends SavedData {
         data.holeX = tag.getIntOr("holeX", 0);
         data.holeY = tag.getIntOr("holeY", 0);
         data.holeZ = tag.getIntOr("holeZ", 0);
-        data.holeLevel = tag.getIntOr("holeLevel", 0);
         // Saves from before the gradual sweep stored a needsShaftClear flag instead of a cursor.
         data.sweepCursor = tag.getIntOr("sweepCursor", tag.getBooleanOr("needsShaftClear", false) ? 0 : -1);
         data.scanPhase = tag.getIntOr("scanPhase", SCAN_NONE);
@@ -1069,7 +1024,6 @@ public class TheHole extends SavedData {
         tag.putInt("holeX", holeX);
         tag.putInt("holeY", holeY);
         tag.putInt("holeZ", holeZ);
-        tag.putInt("holeLevel", holeLevel);
         tag.putInt("sweepCursor", sweepCursor);
         tag.putInt("scanPhase", scanPhase);
         tag.putInt("scanCursor", scanCursor);
