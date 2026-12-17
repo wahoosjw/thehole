@@ -29,8 +29,9 @@ You need JDK 25. Gradle picks it up on its own even if your default Java is newe
 | `/thehole structure <template>` | Place a structure template 25 blocks ahead |
 | `/thehole advancement grant <id>` | Grant a mod advancement |
 | `/thehole advancement trigger <event>` | Fire the `thehole:hole_event` advancement trigger |
-| `/thehole status` | The hole's size, what it's doing, and the flags its next stop needs |
-| `/thehole flag set <flag>` | Set a story flag (tab-completes the flags the stops use) |
+| `/thehole status` | The hole's size, what it's doing, and what its next stage needs |
+| `/thehole stage list` | Every stage, whether the hole has passed it, and any missing functions |
+| `/thehole flag set <flag>` | Set a story flag (tab-completes the flags the stages use) |
 | `/thehole flag clear <flag>` | Clear a story flag |
 | `/thehole flag list` | List the story flags that are set |
 | `/thehole effect open` / `resume` | Play one of the hole's rumbles (the hole must be open) |
@@ -43,33 +44,86 @@ Try the examples: `/thehole item thehole:example_item`, hold dirt and run
 `/thehole recipe transform`, `/thehole structure thehole:structure`,
 `/thehole advancement trigger example`.
 
-## The hole: config, stops and story flags
+## The hole: stages and story flags
 
-The settings are in `config/thehole-synced.toml` in the game folder (`run/` when
-you use `runClient`), created with the defaults the first time a world loads, and
-shared by every world. To give one world its own settings, copy the file into
-that world's `syncedconfig/` folder. Edits apply while the game is running, and
-servers send them to players as they join.
+The hole stops growing at **stages**, and carries on once the story moves on.
+Each stage is a JSON file in `src/main/resources/data/thehole/hole_stage/`. The
+example, `hole_stage/example.json`, stops the hole at radius 16 until the
+`example` flag is set:
 
-| Setting | Default | What it does |
+```json
+{
+  "radius": 16,
+  "requires": ["example"],
+  "hint": "Earn the example advancement: /thehole advancement trigger example",
+  "on_stop": "thehole:story/example_stop",
+  "on_resume": "thehole:story/example_resume"
+}
+```
+
+| Field | Needed? | What it does |
 |---|---|---|
-| `expandIntervalTicks` | `200` | Ticks between expansions (20 ticks = 1 second) |
-| `stops` | `["16: example"]` | Sizes where the hole stops until story flags are set |
-| `fullyDugRadius` | `128` | Radius up to which the whole hole is dug out |
+| `radius` | yes | The hole stops when it reaches this radius |
+| `requires` | no | Story flags that must all be set for the hole to carry on |
+| `hint` | no | Shown by `/thehole status` while the hole waits here. Text, or a text component such as `{"translate": "..."}` |
+| `on_stop` | no | A function to run when the hole stops here |
+| `on_resume` | no | A function to run when the hole carries on, along with the rumble |
+| `interval_ticks` | no | Once past this stage, the ticks between expansions (20 ticks = 1 second), in place of the config's |
+| `resume_after_ticks` | no | Carry on after waiting this long, even if the flags aren't set |
 
-**Stops.** Each entry is `"<radius>: <flag>, <flag>, ..."`. The hole grows to that
-radius and waits there, not getting wider or deeper, until every listed flag is set.
-For a permanent maximum size, list a flag that nothing sets. When it stops and
-when it carries on, every player in the Overworld gets a `thehole:hole_event`
-with the event `hole_stopped` or `hole_resumed`, so advancements can react to both.
+A stage with no `requires` but a `resume_after_ticks` is a timed pause. A stage
+with neither stops the hole for good, which makes it a maximum size. The file's
+name is the stage's id: `hole_stage/example.json` is `thehole:example`.
+
+Once the hole grows past a stage, it's passed for good: clearing a flag later
+doesn't stop the hole again. If a stage's flags are all set before the hole
+reaches it, the hole grows straight past without stopping, and its functions don't run.
+
+**Functions** are text files of ordinary game commands, one per line, in
+`data/thehole/function/`. The path gives the name: `function/story/example_stop.mcfunction`
+is `thehole:story/example_stop`. A stage's functions run as the server, at the centre
+of the hole's opening, so `~ ~ ~` is the hole and `@a[distance=..100]` is everyone near
+it. For example:
+
+```mcfunction
+# Lines starting with # are comments.
+tellraw @a {"text":"The ground goes quiet...","color":"gray","italic":true}
+title @a title {"text":"Silence","color":"dark_red"}
+playsound minecraft:ambient.cave ambient @a ~ ~ ~ 4 0.6
+```
+
+Run a function any time with `/function thehole:story/example_stop`, or try a
+line on its own by typing it in chat with a `/` in front. After editing stage or
+function files while the game is running, run `./gradlew processResources` in a
+second terminal, then `/reload` in game. Restarting `runClient` works too. If a function has a mistake in it, the game skips the whole
+file: the log says "Failed to load function", and `/thehole stage list` shows it
+as a missing function.
+
+When the hole stops and when it carries on, every player in the Overworld also
+gets a `thehole:hole_event` with the event `hole_stopped` or `hole_resumed`, so
+advancements can react to both.
 
 **Story flags** are saved with the world. Set them with `/thehole flag set <flag>`,
 from Java with `TheHole.get(level).setFlag("name")`, or from data: an advancement
-reward can run a function containing `thehole flag set <flag>`. The default stop
+reward or a stage's function can run `thehole flag set <flag>`. The example stage
 works this way: earning the example advancement
 (`/thehole advancement trigger example`) runs
 `data/thehole/function/flags/example.mcfunction`, which sets `example`, and the
 hole carries on past radius 16.
+
+### Config
+
+The technical settings are in `config/thehole-synced.toml` in the game folder
+(`run/` when you use `runClient`), created with the defaults the first time a
+world loads, and shared by every world. To give one world its own settings, copy
+the file into that world's `syncedconfig/` folder. Edits apply while the game is
+running, and servers send them to players as they join.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `expandIntervalTicks` | `200` | Ticks between expansions (20 ticks = 1 second), until a stage sets its own |
+| `fullyDugRadius` | `128` | Radius up to which the whole hole is dug out |
+| `stagesEnabled` | `true` | Turn off to make the hole ignore its stages and never stop |
 
 **Past `fullyDugRadius`** the hole keeps growing on the same schedule and looks the
 same, but it stops loading chunks to dig them. It digs only the chunks that are
@@ -82,12 +136,12 @@ past it leaves anything that wasn't loaded at the time undug.
 
 ## Rumbles: sounds, camera shake and particles
 
-The hole rumbles when it opens and when it carries on after a stop
+The hole rumbles when it opens and when it carries on after a stage
 (`HoleEffects.java`). Each rumble is a sound, a camera shake and dust and
 crumbling rock along the rim, all following one strength curve, so the shake and
 the dust hit as the sound does. Players feel it more the closer they are to the
 rim. The opening is felt within about 100 blocks of the rim; carrying on after a
-stop is felt faintly everywhere in the Overworld, since it's a story beat. Try
+stage is felt faintly everywhere in the Overworld, since it's a story beat. Try
 them with `/thehole effect open` and `/thehole effect resume`.
 
 - **Sounds** are the `thehole:hole.open` and `thehole:hole.resume` sound events
@@ -157,10 +211,18 @@ example to copy and then replace.
 
 ### Tests
 
-`TheHoleGameTests.java` checks that the hole (including its stops, story flags
+`TheHoleGameTests.java` checks that the hole (including its stages, story flags
 and digging past the fully dug radius), the structures and all the example
-content load and work. Add a test when you add content, and run
-`./gradlew runGameTestServer`.
+content load and work. It also checks that every stage file loads and every
+function a stage names exists, so a typo there fails the tests. Add a test when
+you add content, and run `./gradlew runGameTestServer`.
+
+GitHub runs the build and all the tests on every push and pull request
+(`.github/workflows/build.yml`). The result shows as a tick or a cross next to
+each commit, and on pull requests. If it fails, open the run from the cross to
+see which step failed; for failed tests, the server log is attached to the run
+as `game-test-log`. Every run also attaches the built mod jar (`thehole-jar`,
+kept for 14 days), so you can try a build without compiling it yourself.
 
 ## Resources
 

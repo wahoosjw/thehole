@@ -11,5 +11,5 @@
   "thehole.configuration.screenShake.tooltip": "How strongly the camera shakes when the hole rumbles. 0 turns it off.",
   "thehole.configuration.expandIntervalTicks": "Ticks between expansions",
   "thehole.configuration.fullyDugRadius": "Fully dug radius",
-  "thehole.configuration.stops": "Stops"
+  "thehole.configuration.stagesEnabled": "Stop at story stages"
 }

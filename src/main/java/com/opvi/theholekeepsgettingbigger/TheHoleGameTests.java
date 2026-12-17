@@ -1,5 +1,7 @@
 package com.opvi.theholekeepsgettingbigger;
 
+import com.google.gson.JsonParser;
+import com.mojang.serialization.JsonOps;
 import com.opvi.theholekeepsgettingbigger.content.ModItems;
 import com.opvi.theholekeepsgettingbigger.content.ModRecipes;
 import com.opvi.theholekeepsgettingbigger.content.ModStructures;
@@ -78,8 +80,12 @@ public class TheHoleGameTests {
         TEST_FUNCTIONS.register("content_loads", () -> TheHoleGameTests::contentLoads);
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> HOLE_EVENT_TRIGGER =
         TEST_FUNCTIONS.register("hole_event_trigger", () -> TheHoleGameTests::holeEventTrigger);
-    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> STOP_PARSING =
-        TEST_FUNCTIONS.register("stop_parsing", () -> withSettings(TheHoleGameTests::stopParsing));
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> STAGE_PARSING =
+        TEST_FUNCTIONS.register("stage_parsing", () -> withSettings(TheHoleGameTests::stageParsing));
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> SHIPPED_STAGES_VALID =
+        TEST_FUNCTIONS.register("shipped_stages_valid", () -> TheHoleGameTests::shippedStagesValid);
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> STAGE_ACTIONS =
+        TEST_FUNCTIONS.register("stage_actions", () -> withSettings(TheHoleGameTests::stageActions));
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> HOLE_STOPS_FOR_FLAGS =
         TEST_FUNCTIONS.register("hole_stops_for_flags", () -> withSettings(TheHoleGameTests::holeStopsForFlags));
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> DIG_LOADED_ONLY =
@@ -102,7 +108,9 @@ public class TheHoleGameTests {
         event.registerTest(id("hole_tick_cycle"), new FunctionGameTestInstance(HOLE_TICK_CYCLE.key(), testData(environment)));
         event.registerTest(id("content_loads"), new FunctionGameTestInstance(CONTENT_LOADS.key(), testData(environment)));
         event.registerTest(id("hole_event_trigger"), new FunctionGameTestInstance(HOLE_EVENT_TRIGGER.key(), testData(environment)));
-        event.registerTest(id("stop_parsing"), new FunctionGameTestInstance(STOP_PARSING.key(), testData(environment)));
+        event.registerTest(id("stage_parsing"), new FunctionGameTestInstance(STAGE_PARSING.key(), testData(environment)));
+        event.registerTest(id("shipped_stages_valid"), new FunctionGameTestInstance(SHIPPED_STAGES_VALID.key(), testData(environment)));
+        event.registerTest(id("stage_actions"), new FunctionGameTestInstance(STAGE_ACTIONS.key(), testData(environment)));
         event.registerTest(id("hole_stops_for_flags"), new FunctionGameTestInstance(HOLE_STOPS_FOR_FLAGS.key(), testData(environment)));
         event.registerTest(id("dig_loaded_only"), new FunctionGameTestInstance(DIG_LOADED_ONLY.key(), testData(environment)));
         // Waits for a chunk to generate, which the test server doesn't slow down for: allow plenty of ticks.
@@ -376,17 +384,94 @@ public class TheHoleGameTests {
         helper.succeed();
     }
 
-    /** Stops in the config parse as expected, and invalid ones are rejected. */
-    private static void stopParsing(GameTestHelper helper) {
-        helper.assertValueEqual(HoleConfig.parseStop("16: example"), new HoleConfig.Stop(16, List.of("example")), "one flag");
-        helper.assertValueEqual(HoleConfig.parseStop(" 40 :found_the_map,  ch2.done "),
-            new HoleConfig.Stop(40, List.of("found_the_map", "ch2.done")), "two flags, extra spaces");
-        for (String bad : List.of("16", "16:", "x: a", "0: a", "-3: a", "16: A", "16: a,,b", "16: has space")) {
-            helper.assertTrue(HoleConfig.parseStop(bad) == null, "\"" + bad + "\" should be rejected");
+    /** Stage files parse as expected, optional fields can be left out, and invalid ones are rejected. */
+    private static void stageParsing(GameTestHelper helper) {
+        HoleStage full = parseStage("""
+            {"radius": 40, "requires": ["found_the_map", "ch2.done"], "hint": "Look down.",
+             "on_stop": "thehole:story/a", "on_resume": "thehole:story/b", "interval_ticks": 100, "resume_after_ticks": 1200}""");
+        helper.assertValueEqual(full.radius(), 40, "radius");
+        helper.assertValueEqual(full.requires(), List.of("found_the_map", "ch2.done"), "requires");
+        helper.assertValueEqual(full.hint().map(Component::getString), Optional.of("Look down."), "hint");
+        helper.assertValueEqual(full.onStop(), Optional.of(id("story/a")), "on_stop");
+        helper.assertValueEqual(full.onResume(), Optional.of(id("story/b")), "on_resume");
+        helper.assertValueEqual(full.intervalTicks(), Optional.of(100), "interval_ticks");
+        helper.assertValueEqual(full.resumeAfterTicks(), Optional.of(1200), "resume_after_ticks");
+
+        HoleStage minimal = parseStage("{\"radius\": 512}");
+        helper.assertValueEqual(minimal.requires(), List.of(), "requires defaults to none");
+        helper.assertTrue(minimal.onStop().isEmpty() && minimal.hint().isEmpty() && minimal.resumeAfterTicks().isEmpty(), "optional fields default to empty");
+
+        for (String bad : List.of("{}", "{\"radius\": 0}", "{\"radius\": 8, \"requires\": [\"Bad Flag\"]}",
+                "{\"radius\": 8, \"interval_ticks\": 0}", "{\"radius\": 8, \"on_stop\": \"Not An Id\"}")) {
+            helper.assertTrue(HoleStage.CODEC.parse(JsonOps.INSTANCE, JsonParser.parseString(bad)).isError(), bad + " should be rejected");
         }
-        List<HoleConfig.Stop> stops = HoleConfig.parseStops(List.of("64: c", "nonsense", "16: a, b"));
-        helper.assertValueEqual(stops, List.of(new HoleConfig.Stop(16, List.of("a", "b")), new HoleConfig.Stop(64, List.of("c"))),
-            "invalid stops skipped, sorted by radius");
+        helper.succeed();
+    }
+
+    private static HoleStage parseStage(String json) {
+        return HoleStage.CODEC.parse(JsonOps.INSTANCE, JsonParser.parseString(json)).getOrThrow();
+    }
+
+    /**
+     * The stages that ship with the mod loaded, and every function they name exists. A typo in a stage
+     * file, or a command a function can't parse (which makes the game skip the whole function), fails here.
+     */
+    private static void shippedStagesValid(GameTestHelper helper) {
+        MinecraftServer server = helper.getLevel().getServer();
+        List<HoleStage> stages = HoleStages.all();
+        helper.assertTrue(stages.stream().anyMatch(stage -> stage.id().equals(id("example"))), "the example stage loaded: " + stages);
+        for (HoleStage stage : stages) {
+            helper.assertValueEqual(HoleStages.missingFunctions(server, stage), List.of(), "functions named by stage " + stage.id() + " that don't exist");
+        }
+        helper.succeed();
+    }
+
+    /**
+     * A stage runs its on_stop function when the hole stops there and its on_resume function when it
+     * carries on. A timed stage lets the hole carry on by itself, its interval_ticks applies once the
+     * hole is past it, and a stage with no flags and no timer stops the hole for good.
+     * The functions used set the "example" flag on the world's own hole; its flags are put back afterwards.
+     */
+    private static void stageActions(GameTestHelper helper) {
+        HoleStage pause = new HoleStage(id("test_pause"), 6, List.of(), Optional.empty(),
+            Optional.of(id("flags/example")), Optional.of(id("flags/example")), Optional.of(3), Optional.of(30));
+        HoleConfig.Settings settings = new HoleConfig.Settings(1, 128, List.of(pause, HoleStage.of("test_end", 8)));
+        HoleConfig.override = settings;
+        ServerLevel level = helper.getLevel();
+        TheHole world = TheHole.get(level.getServer().overworld());
+        Set<String> flagsBefore = Set.copyOf(world.storyFlags);
+        try {
+            world.storyFlags.remove("example");
+            BlockPos center = helper.absolutePos(new BlockPos(12, 10, 12));
+            fillArena(level, center, 10);
+            TheHole hole = new TheHole();
+            hole.generateHoleAt(level, center);
+
+            tickUntilStopped(helper, hole, 6);
+            helper.assertValueEqual(hole.stoppedAtStage, "thehole:test_pause", "stopped at the timed stage");
+            helper.assertTrue(world.storyFlags.contains("example"), "on_stop ran when the hole stopped");
+            helper.assertValueEqual(hole.intervalTicks(settings), 1, "the config's interval until the stage is passed");
+            world.storyFlags.remove("example");
+
+            tickFor(level, hole, 20);
+            helper.assertValueEqual(hole.radius(), 6, "still waiting before the timer runs out");
+            tickFor(level, hole, 15);
+            helper.assertTrue(hole.passedStages.contains("thehole:test_pause"), "the timer passed the stage");
+            helper.assertTrue(world.storyFlags.contains("example"), "on_resume ran when the hole carried on");
+            helper.assertValueEqual(hole.intervalTicks(settings), 3, "the stage's interval_ticks once past it");
+
+            tickUntilStopped(helper, hole, 8);
+            tickFor(level, hole, 100);
+            helper.assertValueEqual(hole.radius(), 8, "a stage with no flags and no timer stops the hole for good");
+
+            Tag saved = TheHole.CODEC.encodeStart(NbtOps.INSTANCE, hole).getOrThrow();
+            TheHole loaded = TheHole.CODEC.parse(NbtOps.INSTANCE, saved).getOrThrow();
+            helper.assertValueEqual(loaded.stoppedAtStage, "thehole:test_end", "stage after loading");
+            helper.assertValueEqual(List.copyOf(loaded.passedStages), List.of("thehole:test_pause"), "passed stages after loading");
+        } finally {
+            world.storyFlags.clear();
+            world.storyFlags.addAll(flagsBefore);
+        }
         helper.succeed();
     }
 
@@ -396,7 +481,7 @@ public class TheHoleGameTests {
      */
     private static void holeStopsForFlags(GameTestHelper helper) {
         HoleConfig.override = new HoleConfig.Settings(1, 128, List.of(
-            new HoleConfig.Stop(7, List.of("first")), new HoleConfig.Stop(9, List.of("second", "third"))));
+            HoleStage.of("test_first", 7, "first"), HoleStage.of("test_second", 9, "second", "third")));
         ServerLevel level = helper.getLevel();
         TheHole hole = new TheHole();
         BlockPos center = helper.absolutePos(new BlockPos(12, 10, 12));
@@ -424,12 +509,16 @@ public class TheHoleGameTests {
         TheHole loaded = TheHole.CODEC.parse(NbtOps.INSTANCE, saved).getOrThrow();
         helper.assertValueEqual(List.copyOf(loaded.storyFlags), List.of("first", "second"), "flags after loading");
         helper.assertValueEqual(loaded.stoppedAtRadius, 9, "stop after loading");
+        helper.assertValueEqual(loaded.stoppedAtStage, "thehole:test_second", "stage after loading");
 
         hole.setFlag("third");
         tickFor(level, hole, 20);
         helper.assertTrue(hole.radius() > 9, "with every flag set the hole grows past the last stop");
         helper.assertValueEqual(hole.stoppedAtRadius, -1, "and is no longer stopped");
         helper.assertTrue(hole.clearFlag("third"), "clearing a set flag returns true");
+        int radius = hole.radius();
+        tickFor(level, hole, 20);
+        helper.assertTrue(hole.radius() > radius, "a stage the hole has passed doesn't stop it again when a flag is cleared");
         helper.succeed();
     }
 
@@ -439,7 +528,7 @@ public class TheHoleGameTests {
      */
     private static void digLoadedOnly(GameTestHelper helper) {
         // A stop that never lifts, so the test has a point to wait for.
-        HoleConfig.override = new HoleConfig.Settings(1, 8, List.of(new HoleConfig.Stop(43, List.of("never"))));
+        HoleConfig.override = new HoleConfig.Settings(1, 8, List.of(HoleStage.of("test_never", 43, "never")));
         ServerLevel level = helper.getLevel();
         TheHole hole = new TheHole();
         hole.holeGenerated = true;
@@ -473,7 +562,7 @@ public class TheHoleGameTests {
      * out to the hole's full size as soon as it loads, by the hole's normal tick.
      */
     private static void chunkLoadCatchUp(GameTestHelper helper) {
-        HoleConfig.Settings settings = new HoleConfig.Settings(INTERVAL, 8, List.of(new HoleConfig.Stop(1000, List.of("never"))));
+        HoleConfig.Settings settings = new HoleConfig.Settings(INTERVAL, 8, List.of(HoleStage.of("test_never", 1000, "never")));
         ServerLevel level = helper.getLevel();
         TheHole hole = new TheHole();
         hole.holeGenerated = true;
@@ -522,7 +611,7 @@ public class TheHoleGameTests {
      * flags back afterwards.
      */
     private static void flagCommands(GameTestHelper helper) {
-        HoleConfig.override = new HoleConfig.Settings(INTERVAL, 128, List.of(new HoleConfig.Stop(16, List.of("example", "test_flag"))));
+        HoleConfig.override = new HoleConfig.Settings(INTERVAL, 128, List.of(HoleStage.of("test_stage", 16, "example", "test_flag")));
         ServerLevel level = helper.getLevel();
         MinecraftServer server = level.getServer();
         TheHole hole = TheHole.get(server.overworld());
@@ -559,8 +648,12 @@ public class TheHoleGameTests {
             String status = run.apply("thehole status");
             helper.assertTrue(!status.isEmpty() && !status.contains("Unknown"), "status prints something: " + status);
             if (hole.holeGenerated && hole.radius() < 16) {
-                helper.assertTrue(status.contains("Next stop: radius 16, until test_flag is set."), "status names the missing flag: " + status);
+                helper.assertTrue(status.contains("Next stage: thehole:test_stage at radius 16, where it waits until test_flag is set."),
+                    "status names the missing flag: " + status);
             }
+            String stages = run.apply("thehole stage list");
+            helper.assertTrue(stages.contains("thehole:example: radius 16, needs example ("), "stage list shows the example stage: " + stages);
+            helper.assertFalse(stages.contains("missing function"), "stage list finds the example's functions: " + stages);
         } finally {
             hole.storyFlags.clear();
             hole.storyFlags.addAll(flagsBefore);
@@ -589,7 +682,7 @@ public class TheHoleGameTests {
         helper.assertValueEqual(open.strengthAt(500), 0f, "the opening isn't felt far away");
         helper.assertValueEqual(resume.strengthAt(5000), 0.3f, "the resume is felt faintly everywhere");
 
-        HoleConfig.override = new HoleConfig.Settings(1, 128, List.of(new HoleConfig.Stop(6, List.of("go"))));
+        HoleConfig.override = new HoleConfig.Settings(1, 128, List.of(HoleStage.of("test_go", 6, "go")));
         ServerLevel level = helper.getLevel();
         BlockPos center = helper.absolutePos(new BlockPos(12, 10, 12));
         fillArena(level, center, 10);

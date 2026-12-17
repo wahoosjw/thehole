@@ -7,6 +7,8 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
 import com.opvi.theholekeepsgettingbigger.HoleConfig;
 import com.opvi.theholekeepsgettingbigger.HoleEffects;
+import com.opvi.theholekeepsgettingbigger.HoleStage;
+import com.opvi.theholekeepsgettingbigger.HoleStages;
 import com.opvi.theholekeepsgettingbigger.TheHole;
 import com.opvi.theholekeepsgettingbigger.TheHoleKeepsGettingBigger;
 import com.opvi.theholekeepsgettingbigger.content.ModItems;
@@ -22,7 +24,9 @@ import net.minecraft.commands.arguments.IdentifierArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
@@ -37,6 +41,7 @@ import net.minecraft.world.item.crafting.SingleRecipeInput;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.registries.DeferredHolder;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Stream;
@@ -57,6 +62,7 @@ import static net.minecraft.commands.Commands.literal;
  * /thehole flag set|clear &lt;flag&gt;        set or clear one of this world's story flags
  * /thehole flag list                    list the story flags that are set
  * /thehole status                       the hole's size and what it is doing or waiting for
+ * /thehole stage list                   the hole's stages, and which it has passed
  * /thehole effect open|resume           play one of the hole's rumbles
  * </pre>
  */
@@ -74,9 +80,9 @@ public final class TheHoleCommand {
         SharedSuggestionProvider.suggestResource(ctx.getSource().getServer().getAdvancements().getAllAdvancements().stream()
             .map(AdvancementHolder::id).filter(TheHoleCommand::isOurs), builder);
 
-    /** Flags named in the config's stops that aren't set yet. */
-    private static final SuggestionProvider<CommandSourceStack> STOP_FLAGS = (ctx, builder) ->
-        SharedSuggestionProvider.suggest(HoleConfig.current().stops().stream().flatMap(stop -> stop.flags().stream())
+    /** Flags the hole's stages need that aren't set yet. */
+    private static final SuggestionProvider<CommandSourceStack> STAGE_FLAGS = (ctx, builder) ->
+        SharedSuggestionProvider.suggest(HoleStages.all().stream().flatMap(stage -> stage.requires().stream())
             .filter(flag -> !hole(ctx).storyFlags.contains(flag)).distinct(), builder);
     private static final SuggestionProvider<CommandSourceStack> SET_FLAGS = (ctx, builder) ->
         SharedSuggestionProvider.suggest(hole(ctx).storyFlags, builder);
@@ -106,7 +112,7 @@ public final class TheHoleCommand {
                         .executes(TheHoleCommand::fireTrigger))))
             .then(literal("flag")
                 .then(literal("set")
-                    .then(argument("flag", StringArgumentType.word()).suggests(STOP_FLAGS)
+                    .then(argument("flag", StringArgumentType.word()).suggests(STAGE_FLAGS)
                         .executes(ctx -> setFlag(ctx, true))))
                 .then(literal("clear")
                     .then(argument("flag", StringArgumentType.word()).suggests(SET_FLAGS)
@@ -115,6 +121,9 @@ public final class TheHoleCommand {
                     .executes(TheHoleCommand::listFlags)))
             .then(literal("status")
                 .executes(TheHoleCommand::status))
+            .then(literal("stage")
+                .then(literal("list")
+                    .executes(TheHoleCommand::listStages)))
             .then(literal("effect")
                 .then(literal("open").executes(ctx -> playEffect(ctx, HoleEffects.Kind.OPEN)))
                 .then(literal("resume").executes(ctx -> playEffect(ctx, HoleEffects.Kind.RESUME)))));
@@ -131,6 +140,7 @@ public final class TheHoleCommand {
             "/thehole flag set|clear <flag> - set or clear a story flag",
             "/thehole flag list - list the story flags that are set",
             "/thehole status - the hole's size and what it's waiting for",
+            "/thehole stage list - the hole's stages, and which it has passed",
             "/thehole effect open|resume - play one of the hole's rumbles",
             "Worldgen: /place structure thehole:example_structure, /locate structure thehole:example_structure",
         };
@@ -223,7 +233,7 @@ public final class TheHoleCommand {
 
     private static int setFlag(CommandContext<CommandSourceStack> ctx, boolean set) {
         String flag = StringArgumentType.getString(ctx, "flag");
-        if (!HoleConfig.isValidFlag(flag)) {
+        if (!HoleStage.isValidFlag(flag)) {
             return fail(ctx, "Flag names use only a-z, 0-9, _ . and -");
         }
         TheHole hole = hole(ctx);
@@ -245,38 +255,83 @@ public final class TheHoleCommand {
     private static int status(CommandContext<CommandSourceStack> ctx) {
         TheHole hole = hole(ctx);
         HoleConfig.Settings settings = HoleConfig.current();
-        List<String> lines = new java.util.ArrayList<>();
+        List<Component> lines = new ArrayList<>();
         if (!hole.holeGenerated) {
-            lines.add("The hole hasn't opened yet. It opens at the next dawn, or with /makehole.");
+            lines.add(Component.literal("The hole hasn't opened yet. It opens at the next dawn, or with /makehole."));
         } else {
-            lines.add("The hole is at " + hole.center().toShortString() + ", radius " + hole.radius() + ", depth " + hole.holeDepth + ".");
-            String activity;
+            lines.add(Component.literal("The hole is at " + hole.center().toShortString() + ", radius " + hole.radius() + ", depth " + hole.holeDepth + "."));
+            int interval = hole.intervalTicks(settings);
+            HoleStage stopped = hole.blockingStage(settings);
             if (hole.scanPhase != TheHole.SCAN_NONE) {
-                activity = "Working out which blocks its last expansion swallowed.";
+                lines.add(Component.literal("Working out which blocks its last expansion swallowed."));
             } else if (!hole.blocksToRemove.isEmpty()) {
-                activity = "Digging: " + hole.blocksToRemove.size() + " blocks left from its last expansion.";
+                lines.add(Component.literal("Digging: " + hole.blocksToRemove.size() + " blocks left from its last expansion."));
+            } else if (stopped != null && hole.tickCounter >= interval) {
+                lines.add(Component.literal("Stopped at stage " + stopped.id() + " (radius " + stopped.radius() + "), "
+                    + waitDescription(hole, stopped, true) + "."));
+                stopped.hint().ifPresent(hint -> lines.add(Component.literal("Hint: ").append(hint)));
             } else {
-                HoleConfig.Stop stop = hole.blockingStop(settings);
-                if (stop != null && hole.tickCounter >= settings.expandIntervalTicks()) {
-                    activity = "Stopped at radius " + stop.radius() + ", waiting for story flags: " + missing(hole, stop) + ".";
-                } else {
-                    int seconds = Math.max(0, settings.expandIntervalTicks() - hole.tickCounter) / 20;
-                    activity = "Next expansion in about " + seconds + " s.";
-                }
+                lines.add(Component.literal("Next expansion in about " + Math.max(0, interval - hole.tickCounter) / 20 + " s."));
             }
-            lines.add(activity);
-            HoleConfig.Stop next = hole.nextStop(settings);
+            HoleStage next = hole.nextStage(settings);
             if (next != null) {
-                lines.add("Next stop: radius " + next.radius() + ", until " + missing(hole, next) + " " + (missingCount(hole, next) == 1 ? "is" : "are") + " set.");
+                lines.add(Component.literal("Next stage: " + next.id() + " at radius " + next.radius() + ", " + waitDescription(hole, next, false) + "."));
             }
-            lines.add(hole.radius() > settings.fullyDugRadius()
+            lines.add(Component.literal(hole.radius() > settings.fullyDugRadius()
                 ? "Past the fully dug radius (" + settings.fullyDugRadius() + "): only chunks that are loaded get dug."
-                : "Fully dug out up to radius " + settings.fullyDugRadius() + ".");
+                : "Fully dug out up to radius " + settings.fullyDugRadius() + "."));
         }
-        for (String line : lines) {
-            ctx.getSource().sendSuccess(() -> Component.literal(line), false);
+        for (Component line : lines) {
+            ctx.getSource().sendSuccess(() -> line, false);
         }
         return hole.radius();
+    }
+
+    /** How long the hole waits at a stage: "waiting until a, b are set", "... or for 30 s", or "stopping for good". */
+    private static String waitDescription(TheHole hole, HoleStage stage, boolean stoppedHere) {
+        List<String> missing = stage.missingFlags(hole.storyFlags);
+        String prefix = stoppedHere ? "waiting" : "where it waits";
+        String flags = missing.isEmpty() ? "" : " until " + String.join(", ", missing) + (missing.size() == 1 ? " is" : " are") + " set";
+        if (stage.resumeAfterTicks().isPresent()) {
+            int left = stage.resumeAfterTicks().get() - (stoppedHere ? hole.stoppedTicks : 0);
+            return prefix + flags + (flags.isEmpty() ? " for " : ", or for ") + Math.max(0, left) / 20 + " s";
+        }
+        return flags.isEmpty() ? (stoppedHere ? "stopped for good" : "where it stops for good") : prefix + flags;
+    }
+
+    private static int listStages(CommandContext<CommandSourceStack> ctx) {
+        TheHole hole = hole(ctx);
+        HoleConfig.Settings settings = HoleConfig.current();
+        List<HoleStage> stages = HoleStages.all();
+        if (stages.isEmpty()) {
+            ctx.getSource().sendSuccess(() -> Component.literal("No hole stages are loaded: the hole never stops."), false);
+            return 0;
+        }
+        if (settings.stages().isEmpty()) {
+            ctx.getSource().sendSuccess(() -> Component.literal("Stages are turned off in the config (stagesEnabled): the hole ignores these.")
+                .withStyle(ChatFormatting.YELLOW), false);
+        }
+        MinecraftServer server = ctx.getSource().getServer();
+        for (HoleStage stage : stages) {
+            String state;
+            if (hole.passedStages.contains(stage.id().toString())) {
+                state = "passed";
+            } else if (stage.id().toString().equals(hole.stoppedAtStage)) {
+                state = "stopped here";
+            } else if (!hole.isWaitingFor(stage)) {
+                state = "flags set";
+            } else {
+                state = "ahead";
+            }
+            String needs = stage.requires().isEmpty() ? "no flags" : "needs " + String.join(", ", stage.requires());
+            String timer = stage.resumeAfterTicks().map(ticks -> ", or waits " + ticks / 20 + " s").orElse("");
+            MutableComponent line = Component.literal(stage.id() + ": radius " + stage.radius() + ", " + needs + timer + " (" + state + ")");
+            for (Identifier missing : HoleStages.missingFunctions(server, stage)) {
+                line.append(Component.literal(" missing function " + missing).withStyle(ChatFormatting.RED));
+            }
+            ctx.getSource().sendSuccess(() -> line, false);
+        }
+        return stages.size();
     }
 
     private static int playEffect(CommandContext<CommandSourceStack> ctx, HoleEffects.Kind kind) {
@@ -287,14 +342,6 @@ public final class TheHoleCommand {
         hole.startEffect(ctx.getSource().getServer().overworld(), kind);
         ctx.getSource().sendSuccess(() -> Component.literal("Playing the hole's " + kind.name().toLowerCase(java.util.Locale.ROOT) + " rumble"), false);
         return 1;
-    }
-
-    private static String missing(TheHole hole, HoleConfig.Stop stop) {
-        return String.join(", ", stop.flags().stream().filter(flag -> !hole.storyFlags.contains(flag)).toList());
-    }
-
-    private static long missingCount(TheHole hole, HoleConfig.Stop stop) {
-        return stop.flags().stream().filter(flag -> !hole.storyFlags.contains(flag)).count();
     }
 
     /** The world's hole, which lives in the Overworld. */

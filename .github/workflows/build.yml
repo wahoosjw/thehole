@@ -1,10 +1,14 @@
 name: Build
 
+# Builds the mod and runs its in-game tests on every push and pull request.
+# A red cross on a commit or pull request means one of the steps below failed: open the run to see which.
+
 on: [push, pull_request]
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,3 +27,24 @@ jobs:
 
       - name: Build with Gradle
         run: ./gradlew build
+
+      # Starts a headless Minecraft server with the mod, runs every game test in TheHoleGameTests,
+      # and fails this step if any of them fail.
+      - name: Run game tests
+        run: ./gradlew runGameTestServer
+
+      - name: Upload test server log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-test-log
+          path: run/logs/latest.log
+          if-no-files-found: ignore
+
+      # The built mod jar, downloadable from the run's summary page for 14 days.
+      - name: Upload mod jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: thehole-jar
+          path: build/libs/*.jar
+          retention-days: 14

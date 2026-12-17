@@ -3,7 +3,6 @@ package com.opvi.theholekeepsgettingbigger;
 import com.mojang.logging.LogUtils;
 import com.mojang.serialization.Codec;
 import com.opvi.theholekeepsgettingbigger.HoleConfig.Settings;
-import com.opvi.theholekeepsgettingbigger.HoleConfig.Stop;
 import com.opvi.theholekeepsgettingbigger.content.ModTriggers;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.core.BlockPos;
@@ -11,9 +10,11 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.TicketType;
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.entity.ai.village.poi.PoiTypes;
@@ -27,6 +28,7 @@ import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.level.saveddata.SavedDataType;
+import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.registries.DeferredHolder;
 import net.neoforged.neoforge.registries.DeferredRegister;
 import org.jspecify.annotations.Nullable;
@@ -37,6 +39,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.BiConsumer;
@@ -49,7 +52,7 @@ import java.util.function.BiConsumer;
  * time ({@link #removeQueuedBlocks}), then sweeps the whole hole for stragglers ({@link #sweepStep})
  * while it waits for the next step. Each of those spreads its work over many ticks.
  * <p>
- * It stops growing at the stops in the config until their story flags are set. Past the config's
+ * It stops growing at each {@link HoleStage} until the story moves on. Past the config's
  * fully dug radius it only digs chunks that are loaded, and digs out each other chunk inside it as
  * that chunk loads ({@link #catchUpStep}).
  */
@@ -123,8 +126,17 @@ public class TheHole extends SavedData {
     public int rateZ = 1;
     /** Story flags set in this world. See {@link #setFlag}. */
     public final Set<String> storyFlags = new TreeSet<>();
-    /** The radius of the stop the hole is waiting at, or -1 while it isn't stopped. */
+    /** The id of the stage the hole is waiting at, or "" while it isn't stopped. */
+    public String stoppedAtStage = "";
+    /** The radius of the stage the hole is waiting at, or -1 while it isn't stopped. */
     public int stoppedAtRadius = -1;
+    /** How many ticks the hole has waited at its stage, for {@link HoleStage#resumeAfterTicks()}. */
+    public int stoppedTicks = 0;
+    /**
+     * Ids of the stages the hole has grown past, or waited out. They never stop it again, even if a flag
+     * they needed is cleared later.
+     */
+    public final Set<String> passedStages = new TreeSet<>();
     /**
      * Progress of the shaft sweep that runs after each expansion: the index of the next chunk
      * section to check, or -1 when no sweep is running. See {@link #sweepStep}.
@@ -214,26 +226,34 @@ public class TheHole extends SavedData {
             if (sweepCursor >= 0) {
                 sweepStep(level);
             }
-            if (tickCounter < settings.expandIntervalTicks()) {
+            int interval = intervalTicks(settings);
+            if (tickCounter < interval) {
                 tickCounter++;
             }
-            if (tickCounter >= settings.expandIntervalTicks() && sweepCursor < 0) {
-                Stop stop = blockingStop(settings);
-                if (stop != null) {
-                    if (stoppedAtRadius != stop.radius()) {
-                        stoppedAtRadius = stop.radius();
-                        LOGGER.info("The hole stopped at radius {}, waiting for story flags {}", radius(), stop.flags());
-                        fireEvent(level, EVENT_STOPPED);
-                    }
-                } else {
-                    if (stoppedAtRadius >= 0) {
-                        stoppedAtRadius = -1;
-                        LOGGER.info("The hole's story flags are set: it is growing again");
+            if (tickCounter >= interval && sweepCursor < 0) {
+                HoleStage stage = blockingStage(settings);
+                if (stage == null) {
+                    if (!stoppedAtStage.isEmpty()) {
+                        leaveStage(level, settings);
+                        LOGGER.info("The story has moved on: the hole is growing again");
                         fireEvent(level, EVENT_RESUMED);
                         startEffect(level, HoleEffects.Kind.RESUME);
                     }
                     expandHole(level);
                     tickCounter = 0;
+                } else if (!stoppedAtStage.equals(stage.id().toString())) {
+                    // Another stage at the same radius takes over without the hole moving: no rumble.
+                    if (!stoppedAtStage.isEmpty()) leaveStage(level, settings);
+                    stoppedAtStage = stage.id().toString();
+                    stoppedAtRadius = stage.radius();
+                    stoppedTicks = 0;
+                    LOGGER.info("The hole stopped at radius {} for stage {}, waiting for story flags {}",
+                        radius(), stage.id(), stage.missingFlags(storyFlags));
+                    fireEvent(level, EVENT_STOPPED);
+                    runFunction(level, stage, stage.onStop());
+                } else if (stage.resumeAfterTicks().isPresent() && ++stoppedTicks >= stage.resumeAfterTicks().get()) {
+                    LOGGER.info("The hole has waited out stage {}", stage.id());
+                    passedStages.add(stage.id().toString());
                 }
             }
         }
@@ -274,14 +294,14 @@ public class TheHole extends SavedData {
         return new BlockPos(holeX, holeY, holeZ);
     }
 
-    /** The hole's size, as the config's stops measure it: the larger of its two radii. */
+    /** The hole's size, as stages measure it: the larger of its two radii. */
     public int radius() {
         return Math.max(holeRadiusX, holeRadiusZ);
     }
 
-    // ---- Story flags and stops ----
+    // ---- Story flags and stages ----
 
-    /** Sets a story flag. Returns false if it was already set. The hole carries on at its next tick if this was the last flag a stop needed. */
+    /** Sets a story flag. Returns false if it was already set. The hole carries on at its next tick if this was the last flag a stage needed. */
     public boolean setFlag(String flag) {
         boolean added = storyFlags.add(flag);
         if (added) {
@@ -291,27 +311,73 @@ public class TheHole extends SavedData {
         return added;
     }
 
-    /** Clears a story flag. Returns false if it wasn't set. */
+    /** Clears a story flag. Returns false if it wasn't set. Stages the hole has already passed stay passed. */
     public boolean clearFlag(String flag) {
         boolean removed = storyFlags.remove(flag);
         if (removed) setDirty();
         return removed;
     }
 
-    /** The stop the hole is held at now: the first one at or below its size whose flags aren't all set. */
-    public @Nullable Stop blockingStop(Settings settings) {
-        for (Stop stop : settings.stops()) {
-            if (stop.radius() <= radius() && !storyFlags.containsAll(stop.flags())) return stop;
+    /** Whether a stage still holds the hole back: it hasn't been passed, and the story hasn't moved on far enough. */
+    public boolean isWaitingFor(HoleStage stage) {
+        return !passedStages.contains(stage.id().toString()) && !stage.flagsSet(storyFlags);
+    }
+
+    /** The stage the hole is held at now: the first one at or below its size that it's still waiting for. */
+    public @Nullable HoleStage blockingStage(Settings settings) {
+        for (HoleStage stage : settings.stages()) {
+            if (stage.radius() <= radius() && isWaitingFor(stage)) return stage;
         }
         return null;
     }
 
-    /** The next stop the hole will reach, or null if there are none left that it would wait at. */
-    public @Nullable Stop nextStop(Settings settings) {
-        for (Stop stop : settings.stops()) {
-            if (stop.radius() > radius() && !storyFlags.containsAll(stop.flags())) return stop;
+    /** The next stage the hole will stop at, or null if there are none left that it would wait at. */
+    public @Nullable HoleStage nextStage(Settings settings) {
+        for (HoleStage stage : settings.stages()) {
+            if (stage.radius() > radius() && isWaitingFor(stage)) return stage;
         }
         return null;
+    }
+
+    /**
+     * The ticks between expansions: the {@link HoleStage#intervalTicks()} of the last stage passed that
+     * sets one, otherwise the config's.
+     */
+    public int intervalTicks(Settings settings) {
+        int interval = settings.expandIntervalTicks();
+        for (HoleStage stage : settings.stages()) {
+            if (stage.intervalTicks().isPresent() && passedStages.contains(stage.id().toString())) {
+                interval = stage.intervalTicks().get();
+            }
+        }
+        return interval;
+    }
+
+    /** Finishes waiting at {@link #stoppedAtStage}, running its on_resume function if it still exists. */
+    private void leaveStage(ServerLevel level, Settings settings) {
+        String id = stoppedAtStage;
+        stoppedAtStage = "";
+        stoppedAtRadius = -1;
+        stoppedTicks = 0;
+        for (HoleStage stage : settings.stages()) {
+            if (stage.id().toString().equals(id)) runFunction(level, stage, stage.onResume());
+        }
+    }
+
+    /**
+     * Runs one of a stage's functions as the server would, at the centre of the hole's opening, so
+     * {@code ~ ~ ~} and {@code @p} in it are relative to the hole.
+     */
+    private void runFunction(ServerLevel level, HoleStage stage, Optional<Identifier> function) {
+        if (function.isEmpty()) return;
+        MinecraftServer server = level.getServer();
+        server.getFunctions().get(function.get()).ifPresentOrElse(
+            found -> server.getFunctions().execute(found, server.createCommandSourceStack()
+                .withLevel(level)
+                .withPosition(Vec3.atBottomCenterOf(center()))
+                .withPermission(LevelBasedPermissionSet.GAMEMASTER)
+                .withSuppressedOutput()),
+            () -> LOGGER.warn("Hole stage {} names function {}, which doesn't exist", stage.id(), function.get()));
     }
 
     /** Plays one of the hole's rumbles (sound, camera shake and particles) for the players near it. */
@@ -377,7 +443,10 @@ public class TheHole extends SavedData {
         holeGenerated = true;
         sweepCursor = -1;
         scanPhase = SCAN_NONE;
+        stoppedAtStage = "";
         stoppedAtRadius = -1;
+        stoppedTicks = 0;
+        passedStages.clear();
         digLoadedOnly = false;
         catchUp.clear();
         tickCounter = 0;
@@ -411,13 +480,17 @@ public class TheHole extends SavedData {
     // ---- Expanding ----
 
     /**
-     * Grows the hole by one step, no further than the next stop. The blocks it swallows are found by
+     * Grows the hole by one step, no further than the next stage. The blocks it swallows are found by
      * a scan spread over the next few ticks ({@link #scanStep}), then removed gradually from
      * {@link #blocksToRemove}.
      */
     public void expandHole(ServerLevel level) {
         Settings settings = HoleConfig.current();
-        Stop next = nextStop(settings);
+        // Every stage up to here has let the hole carry on, so it's passed for good.
+        for (HoleStage stage : settings.stages()) {
+            if (stage.radius() <= radius()) passedStages.add(stage.id().toString());
+        }
+        HoleStage next = nextStage(settings);
         int limit = next == null ? Integer.MAX_VALUE : next.radius();
         scanFromRadiusX = holeRadiusX;
         scanFromRadiusZ = holeRadiusZ;
@@ -570,8 +643,8 @@ public class TheHole extends SavedData {
     private void finishScan() {
         scanPhase = SCAN_NONE;
         scanCursor = 0;
-        blocksPerTick = Math.max(1, (blocksToRemove.size() + HoleConfig.current().expandIntervalTicks() - 1)
-            / HoleConfig.current().expandIntervalTicks());
+        int interval = intervalTicks(HoleConfig.current());
+        blocksPerTick = Math.max(1, (blocksToRemove.size() + interval - 1) / interval);
         sweepCursor = 0; // starts once the queue has drained
     }
 
@@ -964,9 +1037,15 @@ public class TheHole extends SavedData {
         data.scanFromRadiusZ = tag.getIntOr("scanFromRadiusZ", 0);
         data.scanFromDepth = tag.getIntOr("scanFromDepth", 0);
         data.digLoadedOnly = tag.getBooleanOr("digLoadedOnly", false);
-        data.stoppedAtRadius = tag.getIntOr("stoppedAtRadius", -1);
+        data.stoppedAtStage = tag.getStringOr("stoppedAtStage", "");
+        // Saves from before stages were data files have a radius but no stage: treat them as not stopped.
+        data.stoppedAtRadius = data.stoppedAtStage.isEmpty() ? -1 : tag.getIntOr("stoppedAtRadius", -1);
+        data.stoppedTicks = tag.getIntOr("stoppedTicks", 0);
         for (String flag : tag.getStringOr("storyFlags", "").split(",")) {
             if (!flag.isEmpty()) data.storyFlags.add(flag);
+        }
+        for (String stage : tag.getStringOr("passedStages", "").split(",")) {
+            if (!stage.isEmpty()) data.passedStages.add(stage);
         }
         data.tickCounter = tag.getIntOr("tickCounter", 0);
         data.blocksPerTick = tag.getIntOr("blocksPerTick", 1);
@@ -998,8 +1077,11 @@ public class TheHole extends SavedData {
         tag.putInt("scanFromRadiusZ", scanFromRadiusZ);
         tag.putInt("scanFromDepth", scanFromDepth);
         tag.putBoolean("digLoadedOnly", digLoadedOnly);
+        tag.putString("stoppedAtStage", stoppedAtStage);
         tag.putInt("stoppedAtRadius", stoppedAtRadius);
+        tag.putInt("stoppedTicks", stoppedTicks);
         tag.putString("storyFlags", String.join(",", storyFlags));
+        tag.putString("passedStages", String.join(",", passedStages));
         tag.putInt("tickCounter", tickCounter);
         tag.putInt("blocksPerTick", blocksPerTick);
         tag.putLong("lastSeenDay", lastSeenDay);
