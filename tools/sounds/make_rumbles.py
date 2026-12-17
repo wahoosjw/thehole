@@ -58,6 +58,17 @@ def wobble(n, rng, rate_hz, depth):
     return 1 - depth * (0.5 + 0.5 * w)
 
 
+def grit(x, drive=4.0):
+    """Only the overtones of an overdriven deep sound, 90-700 Hz. Small speakers can't play the
+    sub-bass itself, but they play these, and the ear fills in the missing low end."""
+    return norm(band(np.tanh(drive * norm(x)), 90, 700))
+
+
+def roar(n, rng):
+    """The body of the rumble: gritty low-mid noise that a phone speaker can actually reproduce."""
+    return norm(band(np.tanh(3.0 * brown(n, rng)), 45, 450))
+
+
 def thud(t, at, rng, f_start=70.0, f_end=26.0, length=0.7):
     """A deep impact: a falling sine with a short burst of dirt on top."""
     local = np.clip(t - at, 0, None)
@@ -99,7 +110,7 @@ def trickle(t, rng, start, fade):
 
 def finish(x, fade_out=0.35):
     """Soft-clip, fade the ends, and leave a little headroom."""
-    x = np.tanh(1.6 * norm(x)) / np.tanh(1.6)
+    x = np.tanh(3.0 * norm(x)) / np.tanh(3.0)
     n = int(fade_out * SR)
     x[-n:] *= np.linspace(1, 0, n) ** 2
     x[: int(0.008 * SR)] *= np.linspace(0, 1, int(0.008 * SR))
@@ -111,12 +122,17 @@ def make_open(seed):
     rng = np.random.default_rng(seed)
     t = times(5.0)
     rumble = band(brown(len(t), rng), 18, 140) * wobble(len(t), rng, 5, 0.5)
-    rumble *= np.clip(t / 0.15, 0, 1) * np.exp(-np.clip(t - 1.0, 0, None) / 1.3)
+    env = np.clip(t / 0.15, 0, 1) * np.exp(-np.clip(t - 1.2, 0, None) / 1.4)
+    body = roar(len(t), rng) * wobble(len(t), rng, 4, 0.4)
+    hit = thud(t, 0.0, rng)
     mix = (
-        1.0 * thud(t, 0.0, rng)
-        + 0.8 * norm(rumble)
-        + crunches(t, rng, 40, 0.05, 0.11, 0.45, 0.08)
-        + 0.12 * trickle(t, rng, 0.6, 1.6)
+        0.6 * hit
+        + 1.0 * grit(hit, 3.0)
+        + 0.4 * norm(rumble) * env
+        + 0.9 * grit(rumble, 5.0) * env
+        + 1.4 * body * env
+        + crunches(t, rng, 25, 0.05, 0.14, 0.14, 0.03)
+        + 0.04 * trickle(t, rng, 0.6, 1.6)
     )
     return finish(mix)
 
@@ -131,16 +147,22 @@ def make_resume(seed):
     freq = np.clip(freq, 28, 52)
     phase = 2 * np.pi * np.cumsum(freq) / SR
     groan = sum(np.sin(k * phase) / k for k in range(1, 9))
-    groan = band(np.tanh(2.5 * groan), 20, 320) * swell
-    rumble = band(brown(len(t), rng), 18, 160) * wobble(len(t), rng, 6, 0.6) * (0.3 + swell)
+    groan = band(np.tanh(4.0 * groan), 20, 600) * swell
+    rumble = band(brown(len(t), rng), 18, 160) * wobble(len(t), rng, 6, 0.6)
+    body = roar(len(t), rng) * wobble(len(t), rng, 3, 0.4)
     lurch = 1.8 + rng.uniform(-0.1, 0.1)
+    hit = thud(t, lurch, rng, 80.0, 24.0, 0.9)
     mix = (
-        0.55 * norm(groan)
-        + 0.8 * norm(rumble)
-        + 1.0 * thud(t, lurch, rng, 80.0, 24.0, 0.9)
-        + crunches(t, rng, 12, 0.3, 0.2, 0.08, 0.15)
-        + crunches(t, rng, 30, lurch, 0.09, 0.5, 0.05)
-        + 0.12 * trickle(t, rng, lurch + 0.3, 1.4)
+        0.5 * norm(groan)
+        + 1.0 * grit(groan, 2.0) * swell / max(swell)
+        + 0.4 * norm(rumble) * (0.3 + swell)
+        + 0.9 * grit(rumble, 5.0) * (0.3 + swell)
+        + 0.8 * body * (0.2 + swell)
+        + 0.6 * hit
+        + 1.0 * grit(hit, 3.0)
+        + crunches(t, rng, 8, 0.3, 0.25, 0.03, 0.05)
+        + crunches(t, rng, 20, lurch, 0.12, 0.15, 0.02)
+        + 0.04 * trickle(t, rng, lurch + 0.3, 1.4)
     )
     return finish(mix)
 
