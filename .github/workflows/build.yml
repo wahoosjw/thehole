@@ -38,7 +38,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: game-test-log
-          path: run/logs/latest.log
+          path: run-gametest/logs/latest.log
           if-no-files-found: ignore
 
       # The built mod jar, downloadable from the run's summary page for 14 days.

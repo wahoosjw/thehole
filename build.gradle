@@ -28,6 +28,11 @@ sourceSets.main.resources {
 
 repositories {
     // Add here additional repositories if required by some of the dependencies below.
+    maven {
+        name = 'EngineHub' // WorldEdit, for building structures in the dev client
+        url = 'https://maven.enginehub.org/repo/'
+        content { includeGroup 'com.sk89q.worldedit' }
+    }
 }
 
 base {
@@ -64,6 +69,8 @@ neoForge {
         // The gametest system is also enabled by default for other run configs under the /test command.
         gameTestServer {
             type = "gameTestServer"
+            // Its own folder, so it doesn't load the mods the dev client puts in run/mods (WorldEdit).
+            gameDirectory = project.file('run-gametest')
             systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
         }
 
@@ -101,6 +108,36 @@ neoForge {
         }
     }
 }
+
+// WorldEdit for building structures in the dev client. runClient copies it into run/mods/, the same
+// as installing it by hand; the game tests run in their own folder, so they don't load it, and it
+// never goes into the mod's jar. (NeoForge only loads extra mods from a run's mods folder in 26.3.)
+// Set use_worldedit=false in gradle.properties to remove it, or change worldedit_version to match
+// a newer Minecraft. The server run shares run/, so it loads WorldEdit too once the client has run.
+configurations {
+    worldEdit { transitive = false }
+}
+dependencies {
+    if (project.use_worldedit.toBoolean()) {
+        // The "dist" jar is the same file players download, with WorldEdit's libraries inside.
+        worldEdit "com.sk89q.worldedit:worldedit-neoforge-mc${minecraft_version}:${worldedit_version}:dist"
+    }
+}
+def worldEditJarName = "worldedit-neoforge-mc${minecraft_version}-${worldedit_version}-dist.jar"
+def removeOldWorldEdit = tasks.register('removeOldWorldEdit', Delete) {
+    // Other versions of it, or all of it with use_worldedit=false. Mods you added yourself stay.
+    delete fileTree('run/mods') {
+        include 'worldedit-neoforge-*.jar'
+        if (project.use_worldedit.toBoolean()) exclude worldEditJarName
+    }
+}
+def installWorldEdit = tasks.register('installWorldEdit', Copy) {
+    dependsOn removeOldWorldEdit
+    from configurations.worldEdit
+    into 'run/mods'
+}
+tasks.named('runClient') { dependsOn installWorldEdit }
+neoForge.ideSyncTask installWorldEdit
 
 // Sets up a dependency configuration called 'localRuntime'.
 // This configuration should be used instead of 'runtimeOnly' to declare

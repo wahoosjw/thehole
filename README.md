@@ -15,6 +15,25 @@ You need JDK 25. Gradle picks it up on its own even if your default Java is newe
 | `./gradlew build` | Build the jar into `build/libs/` |
 | `./gradlew runServer` | Start a dedicated server |
 
+The client, the server and their worlds use the `run/` folder; the tests use
+`run-gametest/`, so they always start from a clean world and never load
+WorldEdit. Neither folder goes into git.
+
+### WorldEdit
+
+`runClient` installs [WorldEdit](https://enginehub.org/worldedit) for you, for
+building structures: before the game starts it copies WorldEdit's NeoForge jar
+into `run/mods/`, the same as installing it by hand. It never goes into the
+mod's jar, and the tests don't load it. `runServer` shares `run/`, so it loads
+WorldEdit too once the client has been run.
+
+- To change the version, for a newer Minecraft, set `worldedit_version` in
+  `gradle.properties`; the old jar is removed.
+- To go without it, set `use_worldedit=false` there; the next `runClient`
+  removes it. Other mods you put in `run/mods/` are left alone.
+- If you installed WorldEdit by hand before, delete that jar from `run/mods/`,
+  or the game refuses to start with two copies.
+
 ## Commands (op level 2)
 
 | Command | What it does |
@@ -339,7 +358,8 @@ examples to copy: they're in the game's jar under `data/minecraft/worldgen/`.
 and digging past the fully dug radius), the structures, the example block and
 its ore generation, and all the other example content load and work. It also checks that every stage file loads and every
 function a stage names exists, so a typo there fails the tests. Add a test when
-you add content, and run `./gradlew runGameTestServer`.
+you add content, and run `./gradlew runGameTestServer`. Its log is
+`run-gametest/logs/latest.log`.
 
 GitHub runs the build and all the tests on every push and pull request
 (`.github/workflows/build.yml`). The result shows as a tick or a cross next to
