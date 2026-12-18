@@ -1,0 +1,27 @@
+{
+  "parent": "thehole:root",
+  "display": {
+    "icon": {
+      "id": "thehole:example_item"
+    },
+    "title": {
+      "translate": "advancements.thehole.example_advancement.title"
+    },
+    "description": {
+      "translate": "advancements.thehole.example_advancement.description"
+    },
+    "frame": "task"
+  },
+  "criteria": {
+    "example_event": {
+      "trigger": "thehole:hole_event",
+      "conditions": {
+        "event": "example"
+      }
+    }
+  },
+  "rewards": {
+    "experience": 10,
+    "function": "thehole:flags/example"
+  }
+}

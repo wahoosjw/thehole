@@ -1,0 +1,7 @@
+{
+  "radius": 16,
+  "requires": ["example"],
+  "hint": "Earn the example advancement: /thehole advancement trigger example",
+  "on_stop": "thehole:story/example_stop",
+  "on_resume": "thehole:story/example_resume"
+}

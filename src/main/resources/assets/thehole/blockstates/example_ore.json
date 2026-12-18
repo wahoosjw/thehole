@@ -1,0 +1,5 @@
+{
+  "variants": {
+    "": { "model": "thehole:block/example_ore" }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "display": {
+    "icon": {
+      "id": "thehole:example_item"
+    },
+    "title": {
+      "translate": "advancements.thehole.root.title"
+    },
+    "description": {
+      "translate": "advancements.thehole.root.description"
+    },
+    "background": "minecraft:gui/advancements/backgrounds/stone",
+    "show_toast": false,
+    "announce_to_chat": false
+  },
+  "criteria": {
+    "joined": {
+      "trigger": "minecraft:tick"
+    }
+  }
+}

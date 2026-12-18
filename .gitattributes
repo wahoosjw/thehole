@@ -3,3 +3,8 @@
 # are changed when only line endings change.
 src/generated/**/.cache/cache text eol=lf
 src/generated/**/*.json text eol=lf
+
+# Gradle wrapper scripts: keep the right line endings for each OS
+/gradlew        text eol=lf
+*.bat           text eol=crlf
+*.jar           binary
