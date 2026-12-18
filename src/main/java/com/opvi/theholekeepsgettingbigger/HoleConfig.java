@@ -20,9 +20,16 @@ public final class HoleConfig {
      *
      * @param stages the stages the hole stops at, smallest first: the loaded {@link HoleStages}, or none
      *               if the config turns them off
+     * @param collapseBuilds whether blocks in the {@code thehole:built} tag hang on while something outside
+     *                       the hole holds them up, and collapse once nothing does (see {@link HoleCollapse}),
+     *                       rather than being eaten like terrain
      */
-    public record Settings(int expandIntervalTicks, int fullyDugRadius, List<HoleStage> stages) {
-        public static final Settings DEFAULTS = new Settings(200, 128, List.of());
+    public record Settings(int expandIntervalTicks, int fullyDugRadius, List<HoleStage> stages, boolean collapseBuilds) {
+        public static final Settings DEFAULTS = new Settings(200, 128, List.of(), true);
+
+        public Settings(int expandIntervalTicks, int fullyDugRadius, List<HoleStage> stages) {
+            this(expandIntervalTicks, fullyDugRadius, stages, true);
+        }
     }
 
     private static final ModConfigSpec.Builder BUILDER = new ModConfigSpec.Builder();
@@ -46,6 +53,13 @@ public final class HoleConfig {
             "files that ship with the mod (data/<namespace>/hole_stage/*.json). With this off the hole never stops.")
         .define("stagesEnabled", true);
 
+    static final ModConfigSpec.BooleanValue COLLAPSE_BUILDS = BUILDER
+        .comment(
+            "Whether player builds in the hole's path hang on while they're held up. With this on, blocks in the",
+            "thehole:built tag (planks, bricks, glass, ladders...) stay while they connect to solid ground outside",
+            "the hole, and collapse into it once they don't. With it off, the hole eats them like everything else.")
+        .define("collapseBuilds", true);
+
     public static final ModConfigSpec SPEC = BUILDER.build();
 
     /** Settings to use instead of the config file. Only for tests. */
@@ -57,11 +71,11 @@ public final class HoleConfig {
     /** The settings in use: the config file's once it has loaded, otherwise the defaults. */
     public static Settings current() {
         if (override != null) return override;
-        if (!SPEC.isLoaded()) return new Settings(Settings.DEFAULTS.expandIntervalTicks(), Settings.DEFAULTS.fullyDugRadius(), HoleStages.all());
+        if (!SPEC.isLoaded()) return new Settings(Settings.DEFAULTS.expandIntervalTicks(), Settings.DEFAULTS.fullyDugRadius(), HoleStages.all(), true);
         Settings settings = cached;
         if (settings == null) {
             settings = new Settings(EXPAND_INTERVAL_TICKS.get(), FULLY_DUG_RADIUS.get(),
-                STAGES_ENABLED.get() ? HoleStages.all() : List.of());
+                STAGES_ENABLED.get() ? HoleStages.all() : List.of(), COLLAPSE_BUILDS.get());
             cached = settings;
         }
         return settings;

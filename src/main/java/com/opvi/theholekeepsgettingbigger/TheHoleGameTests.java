@@ -110,6 +110,8 @@ public class TheHoleGameTests {
         TEST_FUNCTIONS.register("rumbles", () -> withSettings(TheHoleGameTests::rumbles));
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> CATCH_UP_DIGS =
         TEST_FUNCTIONS.register("catch_up_digs", () -> withSettings(TheHoleGameTests::catchUpDigs));
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> BUILT_BLOCKS_COLLAPSE =
+        TEST_FUNCTIONS.register("built_blocks_collapse", () -> withSettings(TheHoleGameTests::builtBlocksCollapse));
 
     @SubscribeEvent
     public static void registerTests(RegisterGameTestsEvent event) {
@@ -131,6 +133,7 @@ public class TheHoleGameTests {
         event.registerTest(id("flag_commands"), new FunctionGameTestInstance(FLAG_COMMANDS.key(), testData(environment)));
         event.registerTest(id("rumbles"), new FunctionGameTestInstance(RUMBLES.key(), testData(environment)));
         event.registerTest(id("catch_up_digs"), new FunctionGameTestInstance(CATCH_UP_DIGS.key(), testData(environment)));
+        event.registerTest(id("built_blocks_collapse"), new FunctionGameTestInstance(BUILT_BLOCKS_COLLAPSE.key(), testData(environment)));
     }
 
     private static TestData<Holder<TestEnvironmentDefinition<?>>> testData(Holder<TestEnvironmentDefinition<?>> environment) {
@@ -806,6 +809,76 @@ public class TheHoleGameTests {
     }
 
     /** Stone from {@code size} blocks below the centre up to it, and air above, {@code size} blocks out each way. */
+    /**
+     * Built blocks stay while something outside the hole holds them up and collapse once nothing does;
+     * everything else in the hole's path, including blocks players placed like dirt, is eaten as usual.
+     */
+    private static void builtBlocksCollapse(GameTestHelper helper) {
+        HoleConfig.override = new HoleConfig.Settings(1, 128, List.of(HoleStage.of("test_wall", 8, "never")));
+        ServerLevel level = helper.getLevel();
+        TheHole hole = new TheHole();
+        BlockPos center = helper.absolutePos(new BlockPos(12, 10, 12));
+        fillArena(level, center, 12);
+        BlockState planks = Blocks.OAK_PLANKS.defaultBlockState();
+        // A ledge reaching into the rock past where the hole will stop.
+        List<BlockPos> anchored = new ArrayList<>();
+        for (int x = 3; x <= 11; x++) anchored.add(center.offset(x, -2, 0));
+        // A ledge that only reaches rock the hole will have eaten by radius 8.
+        List<BlockPos> shortLedge = new ArrayList<>();
+        for (int z = 2; z <= 7; z++) shortLedge.add(center.offset(0, -1, z));
+        // A little platform in the middle, which loses everything around it when the hole opens.
+        List<BlockPos> island = List.of(center.offset(-1, -3, -1), center.offset(-1, -3, 0), center.offset(0, -3, -1), center.offset(0, -3, 0));
+        BlockPos dirt = center.offset(-2, -1, 2);
+        for (BlockPos pos : anchored) level.setBlock(pos, planks, Block.UPDATE_CLIENTS);
+        for (BlockPos pos : shortLedge) level.setBlock(pos, planks, Block.UPDATE_CLIENTS);
+        for (BlockPos pos : island) level.setBlock(pos, planks, Block.UPDATE_CLIENTS);
+        level.setBlock(dirt, Blocks.DIRT.defaultBlockState(), Block.UPDATE_CLIENTS);
+
+        hole.generateHoleAt(level, center);
+        for (BlockPos pos : island) assertAir(helper, pos, "the platform with nothing holding it up");
+        assertAir(helper, dirt, "dirt a player placed, which the hole eats like terrain");
+        assertAir(helper, center.offset(4, -1, 0), "rock above the ledge");
+        for (BlockPos pos : anchored) assertBlock(helper, pos, Blocks.OAK_PLANKS, "the anchored ledge at radius 5");
+        for (BlockPos pos : shortLedge) assertBlock(helper, pos, Blocks.OAK_PLANKS, "the short ledge, still held at radius 5");
+
+        tickUntilStopped(helper, hole, 8);
+        assertAir(helper, center.offset(8, -1, 0), "rock above the ledge at radius 8");
+        assertAir(helper, center.offset(8, -3, 0), "rock under the ledge at radius 8");
+        for (BlockPos pos : anchored) assertBlock(helper, pos, Blocks.OAK_PLANKS, "the anchored ledge at radius 8");
+        for (BlockPos pos : shortLedge) assertAir(helper, pos, "the short ledge, once the rock holding it is gone");
+
+        // The floor doesn't hold builds up: the hole is about to eat it.
+        int floorY = hole.holeY - hole.holeDepth - 1;
+        assertBlock(helper, new BlockPos(center.getX() - 2, floorY, center.getZ() - 2), Blocks.STONE, "the floor");
+        List<BlockPos> pillar = List.of(new BlockPos(center.getX() - 2, floorY + 1, center.getZ() - 2),
+            new BlockPos(center.getX() - 2, floorY + 2, center.getZ() - 2));
+        for (BlockPos pos : pillar) level.setBlock(pos, planks, Block.UPDATE_CLIENTS);
+        helper.assertValueEqual(HoleCollapse.settle(level, hole, pillar), 2, "pillar blocks collapsed");
+        for (BlockPos pos : pillar) assertAir(helper, pos, "a pillar standing on the floor");
+
+        // Seen by a player, a collapse falls rather than vanishing.
+        List<BlockPos> beam = List.of(center.offset(-3, 2, 3), center.offset(-2, 2, 3));
+        for (BlockPos pos : beam) level.setBlock(pos, planks, Block.UPDATE_CLIENTS);
+        HoleCollapse.effectsOverride = true;
+        try {
+            helper.assertValueEqual(HoleCollapse.settle(level, hole, beam), 2, "blocks collapsed");
+        } finally {
+            HoleCollapse.effectsOverride = null;
+        }
+        for (BlockPos pos : beam) assertAir(helper, pos, "a floating beam");
+        List<net.minecraft.world.entity.item.FallingBlockEntity> falling = level.getEntitiesOfClass(
+            net.minecraft.world.entity.item.FallingBlockEntity.class, new net.minecraft.world.phys.AABB(center).inflate(8));
+        helper.assertValueEqual(falling.size(), 2, "falling blocks");
+        falling.forEach(net.minecraft.world.entity.Entity::discard);
+
+        // With the rule off, the hole eats built blocks like everything else.
+        HoleConfig.override = new HoleConfig.Settings(1, 128, List.of(), false);
+        hole.sweepCursor = 0;
+        for (int i = 0; hole.sweepCursor >= 0 && i < 1000; i++) hole.sweepStep(level);
+        for (BlockPos pos : anchored.subList(0, 6)) assertAir(helper, pos, "the ledge inside the hole, with the rule off");
+        helper.succeed();
+    }
+
     private static void fillArena(ServerLevel level, BlockPos center, int size) {
         for (BlockPos pos : BlockPos.betweenClosed(center.offset(-size, -size, -size), center.offset(size, 0, size))) {
             level.setBlock(pos, Blocks.STONE.defaultBlockState(), Block.UPDATE_CLIENTS);

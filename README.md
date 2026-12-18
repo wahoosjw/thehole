@@ -1,7 +1,7 @@
 # The Hole Keeps Getting Bigger
 
 A NeoForge mod for Minecraft 26.3. At the first dawn a hole opens near a player
-and it grows wider and deeper every 10 seconds, stopping at points in the story
+and it grows wider and deeper about every 20 seconds, stopping at points in the story
 until the players unlock them.
 
 ## Building and running
@@ -125,6 +125,7 @@ running, and servers send them to players as they join.
 | `expandIntervalTicks` | `200` | Ticks between expansions (20 ticks = 1 second), until a stage sets its own |
 | `fullyDugRadius` | `128` | Radius up to which the whole hole is dug out |
 | `stagesEnabled` | `true` | Turn off to make the hole ignore its stages and never stop |
+| `collapseBuilds` | `true` | Turn off to make the hole eat player builds like terrain (see below) |
 
 **Past `fullyDugRadius`** the hole keeps growing on the same schedule and looks the
 same, but it stops loading chunks to dig them. It digs only the chunks that are
@@ -134,6 +135,39 @@ before anyone sees it. This keeps a huge hole from holding thousands of chunks
 in memory; up to `fullyDugRadius` the whole hole stays loaded while it grows (about
 200 chunks at 128, 800 at 256). Raising `fullyDugRadius` on a hole that is already
 past it leaves anything that wasn't loaded at the time undug.
+
+## Player builds: support and collapse (prototype)
+
+The hole eats terrain, including terrain-like blocks that players place, such as
+dirt and cobblestone. Blocks in the `thehole:built` tag (planks, bricks, glass,
+ladders, chests and so on) are treated differently:
+
+- A connected group of built blocks inside the hole **stays while it's held up**:
+  some block in the group touches solid ground outside the hole's radius (the
+  walls, or the ground around the rim) or an unbreakable block such as bedrock.
+- **The hole's floor doesn't count**, because the hole is about to eat it. Nothing
+  stands on the floor, and nothing floats.
+- A group that loses its support **collapses**. Within 96 blocks of a player, full
+  blocks with air beneath them fall as falling blocks (up to 256 per check) and
+  land as rubble, and the rest break with particles. Further away they're removed
+  quietly. Nothing drops as items, though chests spill what's in them.
+
+So a ledge or a cliffside base built into the wall holds until the hole's edge
+reaches the rock it's built into, then comes down. The check runs after each
+growth step finishes sweeping the hole, and when the hole first opens.
+
+**What counts as built** is the tag file
+`src/main/resources/data/thehole/tags/block/built.json`. Add or remove block ids
+(`minecraft:oak_planks`) or tags (`#minecraft:planks`) there.
+
+**Known limits of the prototype:**
+- There's no limit on how far a build can reach from its support, so one block
+  in the wall holds up any length of bridge. A reach limit is easy to add later.
+- Groups bigger than 4,096 blocks are assumed to be held up, to keep the check
+  cheap.
+- Builds placed inside the hole while it's stopped at a stage aren't checked until
+  it grows again.
+- Anchors, which would hold builds up from inside the hole, aren't built yet.
 
 ## Rumbles: sounds, camera shake and particles
 

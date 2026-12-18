@@ -34,9 +34,11 @@ import net.neoforged.neoforge.registries.DeferredRegister;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -176,6 +178,12 @@ public class TheHole extends SavedData {
     private int effectTick;
     private int floorRowDx = Integer.MIN_VALUE;
     private int floorRowHalfWidth;
+    /**
+     * Built blocks found inside the hole by the carve, sweep or catch-up, waiting for {@link HoleCollapse}
+     * to check whether they're held up. Capped: any left out are found again by the next sweep.
+     */
+    private final Set<BlockPos> collapseCandidates = new LinkedHashSet<>();
+    private static final int MAX_COLLAPSE_CANDIDATES = 65536;
 
     public static TheHole get(ServerLevel level) {
         return level.getDataStorage().computeIfAbsent(TYPE);
@@ -432,12 +440,13 @@ public class TheHole extends SavedData {
                 if (!isInside(dx, dz, holeRadiusX, holeRadiusZ)) continue;
                 for (int y = bottomY; y <= topY; y++) {
                     pos.set(holeX + dx, y, holeZ + dz);
-                    if (isRemovable(level, pos)) {
+                    if (isRemovable(level, pos) && !keepsForCollapse(pos, level.getBlockState(pos))) {
                         level.setBlock(pos, Blocks.AIR.defaultBlockState(), SET_BLOCK_FLAGS);
                     }
                 }
             }
         }
+        settleBuilds(level);
     }
 
     // ---- Expanding ----
@@ -622,7 +631,8 @@ public class TheHole extends SavedData {
         for (int y = fromY; y >= toY; y--) {
             pos.set(x, y, z);
             BlockState state = chunk.getBlockState(pos);
-            if (!state.isAir() && state.getDestroySpeed(level, pos) >= 0) {
+            // Built blocks are left for the sweep, which checks whether they're held up.
+            if (!state.isAir() && state.getDestroySpeed(level, pos) >= 0 && !(collapsing() && HoleCollapse.isBuilt(state))) {
                 blocksToRemove.add(pos.immutable());
             }
         }
@@ -751,7 +761,7 @@ public class TheHole extends SavedData {
             it.remove();
             if (chunk == null) continue;
             BlockState state = chunk.getBlockState(pos);
-            if (!state.isAir() && state.getDestroySpeed(level, pos) >= 0) {
+            if (!state.isAir() && state.getDestroySpeed(level, pos) >= 0 && !(collapsing() && HoleCollapse.isBuilt(state))) {
                 level.setBlock(pos, Blocks.AIR.defaultBlockState(), SET_BLOCK_FLAGS);
             }
         }
@@ -816,6 +826,7 @@ public class TheHole extends SavedData {
         }
         if (sweepCursor >= total) {
             sweepCursor = -1;
+            settleBuilds(level);
         }
         setDirty();
     }
@@ -885,6 +896,7 @@ public class TheHole extends SavedData {
             if (catchUpSection < sectionsY) break; // out of budget part-way through this chunk
             catchUp.remove(chunkPos);
             catchUpSection = 0;
+            settleBuilds(level);
         }
     }
 
@@ -919,6 +931,7 @@ public class TheHole extends SavedData {
                     if (state.isAir()) continue;
                     pos.set(baseX + lx, baseY + ly, baseZ + lz);
                     if (state.getDestroySpeed(level, pos) < 0) continue;
+                    if (keepsForCollapse(pos, state)) continue;
                     if (state.hasBlockEntity() || state.getLightEmission(level, pos) > 0 || PoiTypes.hasPoi(state)) {
                         level.setBlock(pos, Blocks.AIR.defaultBlockState(), SET_BLOCK_FLAGS);
                         continue;
@@ -949,6 +962,36 @@ public class TheHole extends SavedData {
             }
         }
         chunk.markUnsaved();
+    }
+
+    // ---- Player builds ----
+
+    private static boolean collapsing() {
+        return HoleConfig.current().collapseBuilds();
+    }
+
+    /**
+     * Whether the hole should leave this block for {@link HoleCollapse} rather than eat it: it's a built
+     * block and the rule is on. If so, remembers it to check once the current pass is done.
+     */
+    private boolean keepsForCollapse(BlockPos pos, BlockState state) {
+        if (!collapsing() || !HoleCollapse.isBuilt(state)) return false;
+        if (collapseCandidates.size() < MAX_COLLAPSE_CANDIDATES) collapseCandidates.add(pos.immutable());
+        return true;
+    }
+
+    /** Collapses the built blocks found since the last check that nothing outside the hole holds up. */
+    private void settleBuilds(ServerLevel level) {
+        if (collapseCandidates.isEmpty()) return;
+        List<BlockPos> candidates = new ArrayList<>(collapseCandidates);
+        collapseCandidates.clear();
+        int collapsed = HoleCollapse.settle(level, this, candidates);
+        if (collapsed > 0) LOGGER.debug("{} built blocks collapsed into the hole", collapsed);
+    }
+
+    /** Whether the column at (x, z) is inside the hole's current outline. */
+    public boolean isInsideOutline(int x, int z) {
+        return isInside(x - holeX, z - holeZ, holeRadiusX, holeRadiusZ);
     }
 
     // ---- Geometry ----
