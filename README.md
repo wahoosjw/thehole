@@ -26,7 +26,9 @@ You need JDK 25. Gradle picks it up on its own even if your default Java is newe
 | `/thehole block <id>` | Place one of the mod's blocks 2 blocks in front of you |
 | `/thehole recipe unlock <id>` | Unlock a mod recipe in your recipe book |
 | `/thehole recipe transform` | Run the held item through a `thehole:transform` recipe |
-| `/thehole structure <template>` | Place a structure template 25 blocks ahead |
+| `/thehole structure <template> [pos]` | Place a structure, big or small, 25 blocks ahead or at `pos` |
+| `/thehole structure save <name> <from> <to> [skipAir]` | Save a box of any size as a big structure (see below) |
+| `/thehole structure save <name> around <radius> [skipAir]` | The same, for a box reaching `radius` blocks from you |
 | `/thehole advancement grant <id>` | Grant a mod advancement |
 | `/thehole advancement trigger <event>` | Fire the `thehole:hole_event` advancement trigger |
 | `/thehole status` | The hole's size, what it's doing, and what its next stage needs |
@@ -135,6 +137,15 @@ before anyone sees it. This keeps a huge hole from holding thousands of chunks
 in memory; up to `fullyDugRadius` the whole hole stays loaded while it grows (about
 200 chunks at 128, 800 at 256). Raising `fullyDugRadius` on a hole that is already
 past it leaves anything that wasn't loaded at the time undug.
+
+#### A world for building
+
+The config applies to every world. To switch the hole off in one world, use the
+game rule `thehole:hole_enabled`: on the Create World screen under More > Game
+Rules ("The hole opens and grows"), or with `/gamerule thehole:hole_enabled false`.
+With it off the hole never opens at dawn, and a hole that's already open stops
+growing until it's turned back on. `/makehole` still opens one. Use it for any
+world you build structures in, so the hole can't eat them.
 
 ## Player builds: support and collapse (prototype)
 
@@ -261,6 +272,47 @@ raw iron, change the `name` in its loot table.
   `worldgen/structure/`, `worldgen/template_pool/`, and `worldgen/structure_set/`
   (spacing and rarity), plus a biome tag under `tags/worldgen/biome/has_structure/`.
   The example spawns the cabin template about every 32 chunks in Overworld biomes.
+
+#### Making and saving structures
+
+Build in a separate creative world with the hole switched off (see "A world
+for building" below). WorldEdit sees the mod's blocks by their ids, for example
+`//set thehole:example_ore`.
+
+**Up to 48 blocks on each side**, use a structure block (`/give @s structure_block`):
+place it, set it to Save, type a name like `thehole:vault` and a size bigger
+than you need, build inside the outline, and click Save. The file lands in the
+world folder at `generated/thehole/structure/vault.nbt` (in `run/saves/<world>/`
+when you use `runClient`; Singleplayer > Edit > Open World Folder finds it). Copy
+it into `src/main/resources/data/thehole/structure/` to ship it.
+
+**Bigger than that**, use `/thehole structure save`:
+
+```
+/thehole structure save thehole:antenna <corner> <corner>
+/thehole structure save thehole:antenna around 80
+```
+
+- The box can be rough: it's trimmed to the blocks inside it, up to 1,024 blocks
+  on each side. Every chunk in it must be loaded, so stand nearby.
+- It's cut into pieces of up to 48 blocks, saved as ordinary templates
+  (`antenna/0_0_0.nbt`, `antenna/1_0_0.nbt` and so on), plus `antenna.json`, which
+  says where each piece goes. Any single piece can still be loaded and edited with
+  a structure block.
+- Add `skipAir` to leave air out, so placing it keeps whatever is already in the
+  world where the air was. Without it, air overwrites the world, as with a
+  structure block. Structure void blocks are never saved, so they always keep the
+  world as it is.
+- Saving again under the same name replaces it, and deletes any leftover pieces.
+- To ship it, copy `antenna.json` **and** the `antenna` folder from the world's
+  `generated/thehole/structure/` into `src/main/resources/data/thehole/structure/`.
+
+`/thehole structure thehole:antenna` places it, and so does the same command in a
+stage function. Pieces go in one chunk column at a time, about 10 ms of work per
+tick, so a huge structure takes a few seconds rather than freezing the server; it
+waits for any chunk that isn't loaded. From code, use `BigStructures.place`.
+Limits for now: no rotating or mirroring, and a placement that's still going when
+the server stops doesn't resume, so run it again.
 
 ### Ores and other world features
 

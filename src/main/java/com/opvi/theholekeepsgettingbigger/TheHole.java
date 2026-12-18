@@ -192,13 +192,15 @@ public class TheHole extends SavedData {
     /** Runs once per overworld tick. */
     public void tick(ServerLevel level) {
         Settings settings = HoleConfig.current();
-        checkForNewDay(level);
+        boolean enabled = HoleGameRules.holeEnabled(level);
+        checkForNewDay(level, enabled);
         collectNewlyLoadedChunks(settings);
         if (!holeGenerated) return;
 
         if (effect != null && !HoleEffects.step(level, this, effect, effectTick++)) {
             effect = null;
         }
+        if (!enabled) return; // frozen as it is until the game rule is turned back on
         if (!catchUp.isEmpty()) {
             catchUpStep(level);
         }
@@ -246,14 +248,14 @@ public class TheHole extends SavedData {
     }
 
     /** Opens the hole at the first dawn after the mod is running. */
-    private void checkForNewDay(ServerLevel level) {
+    private void checkForNewDay(ServerLevel level, boolean enabled) {
         long day = level.getOverworldClockTime() / TICKS_PER_DAY;
         boolean newDay = lastSeenDay >= 0 && day > lastSeenDay;
         if (day != lastSeenDay) {
             lastSeenDay = day;
             setDirty();
         }
-        if (newDay && !holeGenerated) {
+        if (newDay && !holeGenerated && enabled) {
             BlockPos origin = level.players().isEmpty()
                 ? level.getRespawnData().pos()
                 : level.players().get(0).blockPosition();

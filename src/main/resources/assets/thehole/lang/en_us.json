@@ -12,5 +12,7 @@
   "thehole.configuration.screenShake.tooltip": "How strongly the camera shakes when the hole rumbles. 0 turns it off.",
   "thehole.configuration.expandIntervalTicks": "Ticks between expansions",
   "thehole.configuration.fullyDugRadius": "Fully dug radius",
-  "thehole.configuration.stagesEnabled": "Stop at story stages"
+  "thehole.configuration.stagesEnabled": "Stop at story stages",
+  "gamerule.thehole.hole_enabled": "The hole opens and grows",
+  "gamerule.thehole.hole_enabled.description": "Turn off in worlds for building, so the hole never opens at dawn. A hole that is already open stops growing."
 }

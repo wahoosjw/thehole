@@ -26,6 +26,8 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.Identifier;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import com.opvi.theholekeepsgettingbigger.content.BigStructures;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -110,6 +112,12 @@ public class TheHoleGameTests {
         TEST_FUNCTIONS.register("rumbles", () -> withSettings(TheHoleGameTests::rumbles));
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> CATCH_UP_DIGS =
         TEST_FUNCTIONS.register("catch_up_digs", () -> withSettings(TheHoleGameTests::catchUpDigs));
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> BIG_STRUCTURE_PIECES =
+        TEST_FUNCTIONS.register("big_structure_pieces", () -> TheHoleGameTests::bigStructurePieces);
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> BIG_STRUCTURE_FAR =
+        TEST_FUNCTIONS.register("big_structure_far", () -> TheHoleGameTests::bigStructureFar);
+    private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> HOLE_GAME_RULE =
+        TEST_FUNCTIONS.register("hole_game_rule", () -> withSettings(TheHoleGameTests::holeGameRule));
     private static final DeferredHolder<Consumer<GameTestHelper>, Consumer<GameTestHelper>> BUILT_BLOCKS_COLLAPSE =
         TEST_FUNCTIONS.register("built_blocks_collapse", () -> withSettings(TheHoleGameTests::builtBlocksCollapse));
 
@@ -133,6 +141,10 @@ public class TheHoleGameTests {
         event.registerTest(id("flag_commands"), new FunctionGameTestInstance(FLAG_COMMANDS.key(), testData(environment)));
         event.registerTest(id("rumbles"), new FunctionGameTestInstance(RUMBLES.key(), testData(environment)));
         event.registerTest(id("catch_up_digs"), new FunctionGameTestInstance(CATCH_UP_DIGS.key(), testData(environment)));
+        event.registerTest(id("big_structure_pieces"), new FunctionGameTestInstance(BIG_STRUCTURE_PIECES.key(), testData(environment)));
+        // Loads and generates far-off chunks: allow plenty of ticks.
+        event.registerTest(id("big_structure_far"), new FunctionGameTestInstance(BIG_STRUCTURE_FAR.key(), testData(environment, 6000)));
+        event.registerTest(id("hole_game_rule"), new FunctionGameTestInstance(HOLE_GAME_RULE.key(), testData(environment)));
         event.registerTest(id("built_blocks_collapse"), new FunctionGameTestInstance(BUILT_BLOCKS_COLLAPSE.key(), testData(environment)));
     }
 
@@ -809,6 +821,237 @@ public class TheHoleGameTests {
     }
 
     /** Stone from {@code size} blocks below the centre up to it, and air above, {@code size} blocks out each way. */
+    /**
+     * A box is trimmed to its blocks, cut into pieces (4 blocks here, to keep the test small) and saved
+     * with a layout; placing it rebuilds it exactly, chest contents and all. With skipAir the air isn't
+     * saved, so it leaves what's in the world; and saving again under the same name with fewer pieces
+     * deletes the leftover ones.
+     */
+    private static void bigStructurePieces(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        MinecraftServer server = level.getServer();
+        BlockPos base = helper.absolutePos(BlockPos.ZERO);
+        BoundingBox input = BoundingBox.fromCorners(base, base.offset(13, 13, 9));
+        BoundingBox shape = BoundingBox.fromCorners(base.offset(2, 2, 2), base.offset(11, 10, 7));
+        for (BlockPos pos : BlockPos.betweenClosed(base, base.offset(13, 13, 9))) {
+            boolean solid = shape.isInside(pos) && Math.floorMod(pos.getX() + pos.getY() + pos.getZ(), 3) == 0;
+            level.setBlock(pos, solid ? Blocks.STONE.defaultBlockState() : Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+        }
+        level.setBlock(base.offset(2, 2, 2), Blocks.GLASS.defaultBlockState(), Block.UPDATE_CLIENTS);
+        level.setBlock(base.offset(11, 10, 7), Blocks.GLASS.defaultBlockState(), Block.UPDATE_CLIENTS);
+        BlockPos chestPos = base.offset(6, 6, 4);
+        level.setBlock(chestPos, Blocks.CHEST.defaultBlockState(), Block.UPDATE_CLIENTS);
+        ((net.minecraft.world.level.block.entity.ChestBlockEntity) level.getBlockEntity(chestPos)).setItem(0, new ItemStack(Items.DIAMOND, 3));
+
+        Identifier name = id("test/big_pieces");
+        BigStructures.Saved saved;
+        try {
+            saved = BigStructures.save(level, name, input, false, 4);
+        } catch (java.io.IOException e) {
+            throw helper.assertionException(Component.literal("saving failed: " + e));
+        }
+        helper.assertTrue(saved.box().equals(shape), "trimmed to the blocks: " + saved.box() + ", expected " + shape);
+        helper.assertValueEqual(saved.layout().pieces().size(), 3 * 3 * 2, "pieces");
+        helper.assertTrue(BigStructures.layout(server, name).orElseThrow().equals(saved.layout()), "the layout reads back the same");
+        helper.assertTrue(BigStructures.names(server).anyMatch(name::equals), "the big structure is listed");
+        helper.assertTrue(BigStructures.isPiece(id("test/big_pieces/1_2_0")), "pieces are recognised by their names");
+
+        // Rebuild it above, over dirt: the air overwrites the dirt.
+        BlockPos copy = new BlockPos(shape.minX(), shape.minY() + 20, shape.minZ());
+        fillBox(level, copy, shape, Blocks.DIRT);
+        placeNow(helper, level, name, copy);
+        assertSameBlocks(helper, level, shape, copy);
+        var chest = (net.minecraft.world.level.block.entity.ChestBlockEntity) level.getBlockEntity(copy.offset(chestPos.subtract(new BlockPos(shape.minX(), shape.minY(), shape.minZ()))));
+        helper.assertTrue(chest != null && chest.getItem(0).is(Items.DIAMOND) && chest.getItem(0).getCount() == 3, "the chest's contents come too");
+
+        // Without air, the dirt where the air was stays.
+        Identifier noAir = id("test/big_pieces_no_air");
+        try {
+            BigStructures.save(level, noAir, input, true, 4);
+        } catch (java.io.IOException e) {
+            throw helper.assertionException(Component.literal("saving failed: " + e));
+        }
+        BlockPos copy2 = copy.above(12);
+        fillBox(level, copy2, shape, Blocks.DIRT);
+        placeNow(helper, level, noAir, copy2);
+        BlockPos shapeMin = new BlockPos(shape.minX(), shape.minY(), shape.minZ());
+        for (BlockPos pos : BlockPos.betweenClosed(shapeMin, new BlockPos(shape.maxX(), shape.maxY(), shape.maxZ()))) {
+            BlockState original = level.getBlockState(pos);
+            BlockPos copied = copy2.offset(pos.subtract(shapeMin));
+            assertBlock(helper, copied, original.isAir() ? Blocks.DIRT : original.getBlock(), "the copy without air");
+        }
+
+        // Saving again with bigger pieces leaves fewer, and removes the old ones.
+        try {
+            saved = BigStructures.save(level, name, input, false, 8);
+        } catch (java.io.IOException e) {
+            throw helper.assertionException(Component.literal("saving failed: " + e));
+        }
+        helper.assertValueEqual(saved.layout().pieces().size(), 2 * 2 * 1, "pieces after saving again with bigger ones");
+        helper.assertTrue(level.getStructureTemplateManager().get(id("test/big_pieces/0_0_1")).isEmpty(), "a leftover piece is deleted");
+        helper.assertTrue(level.getStructureTemplateManager().get(id("test/big_pieces/1_1_0")).isPresent(), "a current piece exists");
+
+        // The same through the commands, as a player would type them.
+        ServerPlayer player = (ServerPlayer) helper.makeMockServerPlayer(GameType.CREATIVE);
+        List<String> output = new ArrayList<>();
+        CommandSource capture = new CommandSource() {
+            @Override public void sendSystemMessage(Component message) { output.add(message.getString()); }
+            @Override public boolean acceptsSuccess() { return true; }
+            @Override public boolean acceptsFailure() { return true; }
+            @Override public boolean shouldInformAdmins() { return false; }
+        };
+        CommandSourceStack source = player.createCommandSourceStack().withSource(capture).withPermission(PermissionSet.ALL_PERMISSIONS)
+            .withPosition(net.minecraft.world.phys.Vec3.atCenterOf(new BlockPos(shape.minX() + 5, copy2.getY() + 4, shape.minZ() + 3)));
+        Function<String, String> run = command -> {
+            output.clear();
+            server.getCommands().performPrefixedCommand(source, command);
+            return String.join(" | ", output);
+        };
+        String saveText = run.apply("thehole structure save thehole:test/big_cmd " + input.minX() + " " + input.minY() + " " + input.minZ()
+            + " " + input.maxX() + " " + input.maxY() + " " + input.maxZ());
+        helper.assertTrue(saveText.startsWith("Saved thehole:test/big_cmd: 10 × 9 × 6 blocks from " + shape.minX() + " " + shape.minY() + " " + shape.minZ()),
+            "the save command's reply: " + saveText);
+        helper.assertTrue(saveText.contains("in 1 piece.") && saveText.contains("copy both into src/main/resources/data/thehole/structure/"),
+            "the save command's reply: " + saveText);
+        String aroundText = run.apply("thehole structure save thehole:test/big_around around 6 skipAir");
+        helper.assertTrue(aroundText.startsWith("Saved thehole:test/big_around: 10 × 9 × 6 blocks from " + copy2.getX() + " " + copy2.getY() + " " + copy2.getZ())
+            && aroundText.contains("without air"), "the save-around command's reply: " + aroundText);
+        String emptyText = run.apply("thehole structure save thehole:test/empty ~-3 ~30 ~-3 ~3 ~35 ~3");
+        helper.assertTrue(emptyText.contains("There are no blocks in that box"), "saving an empty box fails: " + emptyText);
+
+        BlockPos copy3 = copy2.above(12);
+        String placeText = run.apply("thehole structure thehole:test/big_cmd " + copy3.getX() + " " + copy3.getY() + " " + copy3.getZ());
+        helper.assertTrue(placeText.startsWith("Placing thehole:test/big_cmd at " + copy3.toShortString()), "the place command's reply: " + placeText);
+        for (int i = 0; i < 100 && !output.stream().anyMatch(line -> line.startsWith("Finished placing")); i++) {
+            BigStructures.tickPlacements();
+        }
+        helper.assertTrue(output.contains("Finished placing thehole:test/big_cmd (1 piece)"), "the placement reports when it's done: " + output);
+        assertSameBlocks(helper, level, shape, copy3);
+        helper.succeed();
+    }
+
+    /**
+     * A 100-block-tall dummy antenna, wider than one piece, is saved with the real 48-block pieces and
+     * placed far away in chunks that aren't loaded yet: the placement waits for them and rebuilds it exactly.
+     */
+    private static void bigStructureFar(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        BlockPos base = helper.absolutePos(BlockPos.ZERO).offset(3000, 0, 0).atY(10);
+        // Load and build the source area here and now.
+        for (int cx = (base.getX() - 30) >> 4; cx <= (base.getX() + 30) >> 4; cx++) {
+            for (int cz = (base.getZ() - 30) >> 4; cz <= (base.getZ() + 30) >> 4; cz++) {
+                level.getChunk(cx, cz);
+            }
+        }
+        for (BlockPos pos : BlockPos.betweenClosed(base.offset(-28, 0, -28), base.offset(28, 105, 28))) {
+            level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+        }
+        for (int y = 0; y < 100; y++) {
+            for (BlockPos pos : BlockPos.betweenClosed(base.offset(0, y, 0), base.offset(1, y, 1))) {
+                level.setBlock(pos.immutable(), Blocks.IRON_BLOCK.defaultBlockState(), Block.UPDATE_CLIENTS);
+            }
+        }
+        // A bowl-shaped dish near the top, 49 blocks across.
+        for (int dx = -24; dx <= 24; dx++) {
+            for (int dz = -24; dz <= 24; dz++) {
+                double r = Math.sqrt(dx * dx + dz * dz);
+                if (r > 24) continue;
+                int y = 84 + (int) (r * r / 64);
+                level.setBlock(base.offset(dx, y, dz), (dx + dz) % 7 == 0 ? Blocks.GLASS.defaultBlockState() : Blocks.SMOOTH_STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+            }
+        }
+        Identifier name = id("test/big_antenna");
+        BigStructures.Saved saved;
+        try {
+            saved = BigStructures.save(level, name, BoundingBox.fromCorners(base.offset(-30, -2, -30), base.offset(30, 110, 30)), true, BigStructures.PIECE_SIZE);
+        } catch (java.io.IOException e) {
+            throw helper.assertionException(Component.literal("saving failed: " + e));
+        }
+        BoundingBox box = saved.box();
+        helper.assertValueEqual(box.getYSpan(), 100, "the antenna's height after trimming");
+        helper.assertValueEqual(box.getXSpan(), 49, "the antenna's width after trimming");
+        helper.assertTrue(saved.layout().pieces().size() > 4, "the antenna takes several pieces: " + saved.layout().pieces().size());
+
+        BlockPos dest = new BlockPos(box.minX() + 4000, box.minY(), box.minZ());
+        helper.assertTrue(level.getChunkSource().getChunkNow(dest.getX() >> 4, dest.getZ() >> 4) == null, "the destination starts unloaded");
+        BigStructures.Placement placement = BigStructures.place(level, name, saved.layout(), dest, pieces -> {});
+        int columns = placement.remaining();
+        BigStructures.tickPlacements();
+        helper.assertValueEqual(placement.remaining(), columns, "chunk columns left after a tick with the destination unloaded");
+        helper.assertFalse(placement.isDone(), "the placement waits for its chunks");
+        // The test server ticks far faster than chunks generate, so load them here rather than waiting.
+        for (int cx = box.minX() + 4000 >> 4; cx <= box.maxX() + 4000 >> 4; cx++) {
+            for (int cz = box.minZ() >> 4; cz <= box.maxZ() >> 4; cz++) {
+                level.getChunk(cx, cz);
+            }
+        }
+        helper.succeedWhen(() -> {
+            helper.assertTrue(placement.isDone(), "waiting for the placement: " + placement.remaining() + " chunk columns left");
+            assertSameBlocks(helper, level, box, dest);
+        });
+    }
+
+    private static void placeNow(GameTestHelper helper, ServerLevel level, Identifier name, BlockPos pos) {
+        BigStructures.Placement placement = BigStructures.place(level, name,
+            BigStructures.layout(level.getServer(), name).orElseThrow(), pos, pieces -> {});
+        for (int i = 0; !placement.isDone(); i++) {
+            helper.assertTrue(i < 1000, "the placement should finish");
+            BigStructures.tickPlacements();
+        }
+    }
+
+    private static void fillBox(ServerLevel level, BlockPos min, BoundingBox like, Block block) {
+        for (BlockPos pos : BlockPos.betweenClosed(min, min.offset(like.getXSpan() - 1, like.getYSpan() - 1, like.getZSpan() - 1))) {
+            level.setBlock(pos, block.defaultBlockState(), Block.UPDATE_CLIENTS);
+        }
+    }
+
+    private static void assertSameBlocks(GameTestHelper helper, ServerLevel level, BoundingBox original, BlockPos copyMin) {
+        BlockPos originalMin = new BlockPos(original.minX(), original.minY(), original.minZ());
+        for (BlockPos pos : BlockPos.betweenClosed(originalMin, new BlockPos(original.maxX(), original.maxY(), original.maxZ()))) {
+            BlockPos copied = copyMin.offset(pos.subtract(originalMin));
+            BlockState expected = level.getBlockState(pos);
+            BlockState actual = level.getBlockState(copied);
+            if (!expected.equals(actual)) {
+                throw helper.assertionException(Component.literal("the copy at " + copied.toShortString() + " is " + actual + "; the original at " + pos.toShortString() + " is " + expected));
+            }
+        }
+    }
+
+    /** With thehole:hole_enabled off, the hole doesn't open at dawn, and an open one stops growing until it's back on. */
+    private static void holeGameRule(GameTestHelper helper) {
+        HoleConfig.override = new HoleConfig.Settings(1, 128, List.of());
+        ServerLevel level = helper.getLevel();
+        try {
+            CommandSourceStack op = level.getServer().createCommandSourceStack().withLevel(level).withSuppressedOutput();
+            try {
+                level.getServer().getCommands().getDispatcher().execute("gamerule thehole:hole_enabled false", op);
+            } catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) {
+                helper.fail("/gamerule thehole:hole_enabled false failed: " + e.getMessage());
+            }
+            helper.assertFalse(HoleGameRules.holeEnabled(level), "the rule is off after /gamerule");
+
+            TheHole unopened = new TheHole();
+            unopened.lastSeenDay = level.getOverworldClockTime() / 24000L - 1; // as if dawn just came
+            unopened.tick(level);
+            helper.assertFalse(unopened.holeGenerated, "the hole doesn't open at dawn with the rule off");
+
+            TheHole hole = new TheHole();
+            BlockPos center = helper.absolutePos(new BlockPos(12, 10, 12));
+            fillArena(level, center, 12);
+            hole.generateHoleAt(level, center);
+            tickFor(level, hole, 300);
+            helper.assertValueEqual(hole.radius(), TheHole.INITIAL_RADIUS, "an open hole's radius with the rule off");
+
+            level.getGameRules().set(HoleGameRules.HOLE_ENABLED.get(), true, level.getServer());
+            tickFor(level, hole, 300);
+            helper.assertTrue(hole.radius() > TheHole.INITIAL_RADIUS, "the hole grows again once the rule is back on");
+        } finally {
+            level.getGameRules().set(HoleGameRules.HOLE_ENABLED.get(), true, level.getServer());
+        }
+        helper.succeed();
+    }
+
     /**
      * Built blocks stay while something outside the hole holds them up and collapse once nothing does;
      * everything else in the hole's path, including blocks players placed like dirt, is eaten as usual.

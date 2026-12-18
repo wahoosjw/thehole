@@ -1,6 +1,7 @@
 package com.opvi.theholekeepsgettingbigger;
 
 import com.mojang.logging.LogUtils;
+import com.opvi.theholekeepsgettingbigger.content.BigStructures;
 import com.opvi.theholekeepsgettingbigger.content.ModBlocks;
 import com.opvi.theholekeepsgettingbigger.content.ModCreativeTabs;
 import com.opvi.theholekeepsgettingbigger.content.ModItems;
@@ -36,6 +37,8 @@ public class TheHoleKeepsGettingBigger {
         ModRecipes.BOOK_CATEGORIES.register(modEventBus);
         ModTriggers.TRIGGERS.register(modEventBus);
         TheHole.TICKET_TYPES.register(modEventBus);
+        HoleGameRules.RULES.register(modEventBus);
+        BigStructures.TICKET_TYPES.register(modEventBus);
         TheHoleGameTests.TEST_FUNCTIONS.register(modEventBus);
         LOGGER.info("The Hole Keeps Getting Bigger mod loaded!");
     }

@@ -7,6 +7,7 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
 import com.opvi.theholekeepsgettingbigger.HoleConfig;
 import com.opvi.theholekeepsgettingbigger.HoleEffects;
+import com.opvi.theholekeepsgettingbigger.HoleGameRules;
 import com.opvi.theholekeepsgettingbigger.HoleStage;
 import com.opvi.theholekeepsgettingbigger.HoleStages;
 import com.opvi.theholekeepsgettingbigger.TheHole;
@@ -29,6 +30,10 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.resources.Identifier;
+import com.opvi.theholekeepsgettingbigger.content.BigStructures;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -60,7 +65,8 @@ import static net.minecraft.commands.Commands.literal;
  * /thehole block &lt;block&gt;                place one of the mod's blocks 2 blocks in front of you
  * /thehole recipe unlock &lt;recipe&gt;       unlock a recipe in your recipe book
  * /thehole recipe transform             apply a thehole:transform recipe to the item in your hand
- * /thehole structure &lt;template&gt;         place a structure template 25 blocks in front of you
+ * /thehole structure &lt;template&gt; [pos]   place a structure, big or small, 25 blocks in front of you or at pos
+ * /thehole structure save &lt;name&gt; ...     save a box of any size as a big structure (see {@link BigStructures})
  * /thehole advancement grant &lt;id&gt;       grant one of the mod's advancements
  * /thehole advancement trigger &lt;event&gt;  fire the thehole:hole_event trigger for yourself
  * /thehole flag set|clear &lt;flag&gt;        set or clear one of this world's story flags
@@ -80,8 +86,11 @@ public final class TheHoleCommand {
     private static final SuggestionProvider<CommandSourceStack> RECIPES = (ctx, builder) ->
         SharedSuggestionProvider.suggestResource(ctx.getSource().getServer().getRecipeManager().getRecipes().stream()
             .map(recipe -> recipe.id().identifier()).filter(TheHoleCommand::isOurs), builder);
+    /** Templates and big structures, leaving out the pieces big structures are made of. */
     private static final SuggestionProvider<CommandSourceStack> TEMPLATES = (ctx, builder) ->
-        SharedSuggestionProvider.suggestResource(ModStructures.templates(ctx.getSource().getLevel()), builder);
+        SharedSuggestionProvider.suggestResource(java.util.stream.Stream.concat(
+            ModStructures.templates(ctx.getSource().getLevel()).filter(id -> !BigStructures.isPiece(id)),
+            BigStructures.names(ctx.getSource().getServer())).distinct(), builder);
     private static final SuggestionProvider<CommandSourceStack> ADVANCEMENTS = (ctx, builder) ->
         SharedSuggestionProvider.suggestResource(ctx.getSource().getServer().getAdvancements().getAllAdvancements().stream()
             .map(AdvancementHolder::id).filter(TheHoleCommand::isOurs), builder);
@@ -110,8 +119,22 @@ public final class TheHoleCommand {
                 .then(literal("transform")
                     .executes(TheHoleCommand::transformHeldItem)))
             .then(literal("structure")
+                .then(literal("save")
+                    .then(argument("name", IdentifierArgument.id())
+                        .then(argument("from", BlockPosArgument.blockPos())
+                            .then(argument("to", BlockPosArgument.blockPos())
+                                .executes(ctx -> saveStructure(ctx, false))
+                                .then(literal("skipAir")
+                                    .executes(ctx -> saveStructure(ctx, true)))))
+                        .then(literal("around")
+                            .then(argument("radius", IntegerArgumentType.integer(1, BigStructures.MAX_SAVE_SIZE / 2))
+                                .executes(ctx -> saveStructure(ctx, false))
+                                .then(literal("skipAir")
+                                    .executes(ctx -> saveStructure(ctx, true)))))))
                 .then(argument("template", IdentifierArgument.id()).suggests(TEMPLATES)
-                    .executes(TheHoleCommand::placeStructure)))
+                    .executes(ctx -> placeStructure(ctx, false))
+                    .then(argument("pos", BlockPosArgument.blockPos())
+                        .executes(ctx -> placeStructure(ctx, true)))))
             .then(literal("advancement")
                 .then(literal("grant")
                     .then(argument("advancement", IdentifierArgument.id()).suggests(ADVANCEMENTS)
@@ -144,7 +167,9 @@ public final class TheHoleCommand {
             "/thehole block <block> - place a block 2 blocks in front of you",
             "/thehole recipe unlock <recipe> - unlock a recipe",
             "/thehole recipe transform - transform the item in your hand",
-            "/thehole structure <template> - place a structure 25 blocks ahead",
+            "/thehole structure <template> [pos] - place a structure 25 blocks ahead, or at pos",
+            "/thehole structure save <name> <from> <to> [skipAir] - save a box of any size",
+            "/thehole structure save <name> around <radius> [skipAir] - save the blocks around you",
             "/thehole advancement grant <id> - grant an advancement",
             "/thehole advancement trigger <event> - fire a hole_event trigger",
             "/thehole flag set|clear <flag> - set or clear a story flag",
@@ -221,17 +246,65 @@ public final class TheHoleCommand {
         return 1;
     }
 
-    private static int placeStructure(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
-        ServerPlayer player = ctx.getSource().getPlayerOrException();
+    private static int placeStructure(CommandContext<CommandSourceStack> ctx, boolean hasPos) throws CommandSyntaxException {
         ServerLevel level = ctx.getSource().getLevel();
         Identifier id = IdentifierArgument.getId(ctx, "template");
-        Vec3 look = player.getLookAngle();
-        BlockPos pos = player.blockPosition().offset((int) Math.round(look.x * 25), 0, (int) Math.round(look.z * 25));
+        BlockPos pos;
+        if (hasPos) {
+            pos = BlockPosArgument.getBlockPos(ctx, "pos");
+        } else {
+            ServerPlayer player = ctx.getSource().getPlayerOrException();
+            Vec3 look = player.getLookAngle();
+            pos = player.blockPosition().offset((int) Math.round(look.x * 25), 0, (int) Math.round(look.z * 25));
+        }
+        var layout = BigStructures.layout(ctx.getSource().getServer(), id);
+        if (layout.isPresent()) {
+            CommandSourceStack source = ctx.getSource();
+            try {
+                BigStructures.Placement placement = BigStructures.place(level, id, layout.get(), pos, pieces ->
+                    source.sendSuccess(() -> Component.literal("Finished placing " + id + " (" + count(pieces, "piece") + ")"), true));
+                source.sendSuccess(() -> Component.literal("Placing " + id + " at " + pos.toShortString() + ", "
+                    + layout.get().size().toShortString() + " blocks in " + count(layout.get().pieces().size(), "piece") + ", over the next "
+                    + Math.max(1, placement.remaining() / 20) + "+ s..."), true);
+            } catch (IllegalArgumentException e) {
+                return fail(ctx, e.getMessage());
+            }
+            return 1;
+        }
         if (!ModStructures.place(level, id, pos)) {
             return fail(ctx, "No structure template " + id + " (expected data/" + id.getNamespace() + "/structure/" + id.getPath() + ".nbt)");
         }
         ctx.getSource().sendSuccess(() -> Component.literal("Placed " + id + " at " + pos.toShortString()), false);
         return 1;
+    }
+
+    private static int saveStructure(CommandContext<CommandSourceStack> ctx, boolean skipAir) throws CommandSyntaxException {
+        ServerLevel level = ctx.getSource().getLevel();
+        Identifier name = IdentifierArgument.getId(ctx, "name");
+        BoundingBox box;
+        try {
+            box = BoundingBox.fromCorners(BlockPosArgument.getLoadedBlockPos(ctx, "from"), BlockPosArgument.getLoadedBlockPos(ctx, "to"));
+        } catch (IllegalArgumentException e) {
+            int radius = IntegerArgumentType.getInteger(ctx, "radius");
+            BlockPos center = BlockPos.containing(ctx.getSource().getPosition());
+            box = BoundingBox.fromCorners(center.offset(-radius, -radius, -radius), center.offset(radius, radius, radius));
+        }
+        BigStructures.Saved saved;
+        try {
+            saved = BigStructures.save(level, name, box, skipAir, BigStructures.PIECE_SIZE);
+        } catch (IllegalArgumentException e) {
+            return fail(ctx, e.getMessage());
+        } catch (java.io.IOException e) {
+            return fail(ctx, "Couldn't save " + name + ": " + e.getMessage());
+        }
+        BoundingBox b = saved.box();
+        String folder = "generated/" + name.getNamespace() + "/structure/";
+        ctx.getSource().sendSuccess(() -> Component.literal("Saved " + name + ": " + b.getXSpan() + " × " + b.getYSpan() + " × " + b.getZSpan()
+            + " blocks from " + b.minX() + " " + b.minY() + " " + b.minZ() + " to " + b.maxX() + " " + b.maxY() + " " + b.maxZ()
+            + ", in " + count(saved.layout().pieces().size(), "piece") + (skipAir ? ", without air." : ".")), true);
+        ctx.getSource().sendSuccess(() -> Component.literal("It's in this world's " + folder + " folder: " + name.getPath() + ".json and the "
+            + name.getPath() + " folder. To ship it with the mod, copy both into src/main/resources/data/" + name.getNamespace() + "/structure/."), false);
+        return saved.layout().pieces().size();
     }
 
     private static int grantAdvancement(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
@@ -282,6 +355,9 @@ public final class TheHoleCommand {
         TheHole hole = hole(ctx);
         HoleConfig.Settings settings = HoleConfig.current();
         List<Component> lines = new ArrayList<>();
+        if (!HoleGameRules.holeEnabled(ctx.getSource().getServer().overworld())) {
+            lines.add(Component.literal("The hole is switched off in this world (game rule thehole:hole_enabled), so it won't open or grow."));
+        }
         if (!hole.holeGenerated) {
             lines.add(Component.literal("The hole hasn't opened yet. It opens at the next dawn, or with /makehole."));
         } else {
@@ -382,6 +458,10 @@ public final class TheHoleCommand {
 
     private static boolean isOurs(Identifier id) {
         return id.getNamespace().equals(MODID);
+    }
+
+    private static String count(int n, String thing) {
+        return n + " " + thing + (n == 1 ? "" : "s");
     }
 
     private static int fail(CommandContext<CommandSourceStack> ctx, String message) {
